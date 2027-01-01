@@ -5,11 +5,13 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    ports:
+      - "${WEBUI_PORT:-8080}:8080"
     volumes:
       - ./data:/data
       # Change the left side to your NAS video folder.
       - /volume1/video/telegram:/downloads
-    command: ["telegram-nas", "-c", "/data/config.yaml", "run"]
+    command: ["telegram-nas", "-c", "/data/config.yaml", "web"]
 
   xray:
     image: ghcr.io/xtls/xray-core:latest

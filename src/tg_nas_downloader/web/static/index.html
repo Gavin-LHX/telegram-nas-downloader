@@ -1,0 +1,1003 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Telegram NAS Downloader</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='8' fill='%230284c7'/%3E%3Cpath d='M20.7 8.4L18.1 20.1C17.9 20.9 17.4 21.1 16.7 20.7L12.9 17.9L11.1 19.6C10.9 19.8 10.7 20 10.3 20L10.6 16.1L17.7 9.7C18 9.4 17.6 9.3 17.2 9.5L8.4 15.1L4.6 13.9C3.8 13.6 3.8 13.1 4.8 12.7L19.6 7C20.3 6.8 20.9 7.2 20.7 8.4Z' fill='white'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- WebUI Password Login Overlay -->
+  <div id="login-screen" class="login-screen hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-logo lg">
+          <svg viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <rect width="28" height="28" rx="8" fill="url(#tg-grad-login)" />
+            <path d="M20.7 8.4L18.1 20.1C17.9 20.9 17.4 21.1 16.7 20.7L12.9 17.9L11.1 19.6C10.9 19.8 10.7 20 10.3 20L10.6 16.1L17.7 9.7C18 9.4 17.6 9.3 17.2 9.5L8.4 15.1L4.6 13.9C3.8 13.6 3.8 13.1 4.8 12.7L19.6 7C20.3 6.8 20.9 7.2 20.7 8.4Z" fill="white" />
+            <defs>
+              <linearGradient id="tg-grad-login" x1="0" y1="0" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#38BDF8" />
+                <stop offset="1" stop-color="#2563EB" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div>
+          <h1>Telegram NAS Downloader</h1>
+          <p class="muted">此面板已启用访问密码保护</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="form-stack">
+        <label class="field">
+          <span>访问密码</span>
+          <input
+            id="login-password-input"
+            type="password"
+            placeholder="请输入 WebUI 访问密码"
+            autocomplete="current-password"
+            required
+          />
+        </label>
+        <div id="login-error" class="inline-alert error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block" id="login-submit-btn">进入控制台</button>
+      </form>
+      <p class="login-hint">密码由环境变量 <code>WEBUI_PASSWORD</code> 或配置文件 <code>web.password</code> 控制。</p>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-logo">
+            <svg viewBox="0 0 28 28" fill="none" aria-hidden="true">
+              <rect width="28" height="28" rx="8" fill="url(#tg-grad)" />
+              <path d="M20.7 8.4L18.1 20.1C17.9 20.9 17.4 21.1 16.7 20.7L12.9 17.9L11.1 19.6C10.9 19.8 10.7 20 10.3 20L10.6 16.1L17.7 9.7C18 9.4 17.6 9.3 17.2 9.5L8.4 15.1L4.6 13.9C3.8 13.6 3.8 13.1 4.8 12.7L19.6 7C20.3 6.8 20.9 7.2 20.7 8.4Z" fill="white" />
+              <defs>
+                <linearGradient id="tg-grad" x1="0" y1="0" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#38BDF8" />
+                  <stop offset="1" stop-color="#2563EB" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <strong>TG NAS</strong>
+            <span id="app-version" class="version-pill">v0.1.0</span>
+          </div>
+        </div>
+        <button id="sidebar-close-btn" class="icon-btn mobile-only" aria-label="关闭导航">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="sse-pill" id="sse-indicator">
+        <span class="dot"></span>
+        <span class="sse-label">正在连接实时流...</span>
+      </div>
+
+      <nav class="nav-list" aria-label="主导航">
+        <button class="nav-item active" data-page="dashboard">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span>总览</span>
+          <span id="nav-badge-active" class="nav-badge accent hidden">0</span>
+        </button>
+        <button class="nav-item" data-page="chats">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+          <span>频道与群组</span>
+          <span id="nav-badge-chats" class="nav-badge muted">0</span>
+        </button>
+        <button class="nav-item" data-page="downloads">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>下载记录</span>
+          <span id="nav-badge-failed" class="nav-badge danger hidden">0</span>
+        </button>
+        <button class="nav-item" data-page="account">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          <span>Telegram 账号</span>
+          <span id="nav-dot-account" class="status-dot warn"></span>
+        </button>
+        <button class="nav-item" data-page="logs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span>实时日志</span>
+        </button>
+        <button class="nav-item" data-page="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>系统设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" title="切换明暗主题">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          <span id="theme-toggle-label">浅色模式</span>
+        </button>
+        <a href="/miniapp" target="_blank" rel="noopener" class="btn btn-ghost btn-sm" title="预览移动端 Mini App">Mini App</a>
+        <button id="webui-logout-btn" class="btn btn-ghost btn-sm hidden" title="退出面板登录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span>退出</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="sidebar-open-btn" class="icon-btn mobile-only" aria-label="打开导航">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <div>
+            <h2 id="page-title">总览</h2>
+            <p id="page-subtitle" class="topbar-sub">实时监控 Telegram 视频下载状态与 NAS 归档进度</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="topbar-status-chip" class="status-chip" data-goto="account">
+            <span class="dot"></span>
+            <span id="topbar-status-text">初始化中...</span>
+          </button>
+          <button id="topbar-listener-btn" class="btn btn-secondary btn-sm">启动监听</button>
+          <button id="topbar-backfill-btn" class="btn btn-primary btn-sm">历史补抓</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- ==================== PAGE: DASHBOARD ==================== -->
+        <section id="page-dashboard" class="page active">
+          <!-- Guided Setup Banner -->
+          <div id="setup-banner" class="setup-banner hidden">
+            <div class="setup-banner-head">
+              <div>
+                <h3>快速初始化向导</h3>
+                <p class="muted">按以下 3 步完成配置后即可自动监听并下载 Telegram 视频到 NAS。</p>
+              </div>
+            </div>
+            <div class="setup-steps">
+              <div class="setup-step" id="setup-step-1">
+                <span class="step-num">1</span>
+                <div class="step-body">
+                  <strong>配置 API 凭据</strong>
+                  <span class="muted">填写 api_id 与 api_hash</span>
+                </div>
+                <button class="btn btn-sm btn-secondary" data-goto="settings">去配置</button>
+              </div>
+              <div class="setup-step" id="setup-step-2">
+                <span class="step-num">2</span>
+                <div class="step-body">
+                  <strong>登录 Telegram</strong>
+                  <span class="muted">支持验证码或扫码登录</span>
+                </div>
+                <button class="btn btn-sm btn-secondary" data-goto="account">去登录</button>
+              </div>
+              <div class="setup-step" id="setup-step-3">
+                <span class="step-num">3</span>
+                <div class="step-body">
+                  <strong>选择监听频道</strong>
+                  <span class="muted">可视化勾选群组或频道</span>
+                </div>
+                <button class="btn btn-sm btn-secondary" data-goto="chats">去选群</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- KPI Grid -->
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-top">
+                <span class="kpi-label">已完成归档</span>
+                <span class="kpi-icon emerald">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+                </span>
+              </div>
+              <div class="kpi-value tabular" id="kpi-done-count">0</div>
+              <div class="kpi-meta tabular">
+                <span id="kpi-done-size">0 B</span>
+                <span class="sep">·</span>
+                <span id="kpi-24h">近 24h +0</span>
+              </div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-top">
+                <span class="kpi-label">实时下载</span>
+                <span class="kpi-icon sky">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+                </span>
+              </div>
+              <div class="kpi-value tabular" id="kpi-speed">0 B/s</div>
+              <div class="kpi-meta tabular">
+                <span id="kpi-active-workers">活跃 0 / 2 并发</span>
+                <span class="sep">·</span>
+                <span id="kpi-listener-label">未监听</span>
+              </div>
+            </div>
+
+            <div class="kpi-card clickable" id="kpi-failed-card" title="点击筛选失败记录">
+              <div class="kpi-top">
+                <span class="kpi-label">失败 / 过滤</span>
+                <span class="kpi-icon rose">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                </span>
+              </div>
+              <div class="kpi-value tabular" id="kpi-failed-count">0</div>
+              <div class="kpi-meta tabular">
+                <span id="kpi-dup-skip">去重 0 · 跳过 0</span>
+              </div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-top">
+                <span class="kpi-label">NAS 存储剩余</span>
+                <span class="kpi-icon amber">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
+                </span>
+              </div>
+              <div class="kpi-value tabular" id="kpi-disk-free">-</div>
+              <div class="disk-bar-wrap">
+                <div class="progress-track sm"><div class="progress-fill" id="kpi-disk-bar" style="width:0%"></div></div>
+                <span class="kpi-meta tabular" id="kpi-disk-detail">-</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Backfill Status Card -->
+          <div id="backfill-card" class="card accent-border hidden">
+            <div class="card-header">
+              <div class="card-title-row">
+                <span class="pulse-dot"></span>
+                <h3>历史补抓任务</h3>
+                <span id="backfill-badge" class="badge info">运行中</span>
+              </div>
+              <button id="backfill-stop-btn" class="btn btn-danger btn-sm">停止补抓</button>
+            </div>
+            <div class="backfill-grid tabular" id="backfill-metrics"></div>
+          </div>
+
+          <!-- Active Downloads -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title-row">
+                <h3>实时下载队列</h3>
+                <span id="active-count-badge" class="badge muted">0 个任务</span>
+              </div>
+              <div class="card-actions">
+                <button id="dash-reload-listener-btn" class="btn btn-ghost btn-sm">重载监听</button>
+              </div>
+            </div>
+            <div id="active-downloads-list" class="active-list"></div>
+          </div>
+
+          <!-- Lower Grid -->
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <h3>频道归档分布</h3>
+                <button class="btn btn-ghost btn-sm" data-goto="chats">管理频道</button>
+              </div>
+              <div id="chat-breakdown-list" class="breakdown-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>最近下载动态</h3>
+                <button class="btn btn-ghost btn-sm" data-goto="downloads">查看全部 →</button>
+              </div>
+              <div id="recent-downloads-list" class="recent-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE: CHATS & BACKFILL ==================== -->
+        <section id="page-chats" class="page">
+          <div id="chats-dirty-bar" class="sticky-bar hidden">
+            <div>
+              <strong>监听列表有未保存修改</strong>
+              <span id="chats-dirty-summary" class="muted"></span>
+            </div>
+            <div class="btn-row">
+              <button id="chats-revert-btn" class="btn btn-ghost btn-sm">还原</button>
+              <button id="chats-save-btn" class="btn btn-primary btn-sm">保存并热重载监听</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>当前监听列表</h3>
+                <p class="muted sm">选中的频道/群组会在收到新视频时自动下载，也可手动添加数字 ID 或 @username。</p>
+              </div>
+              <div class="btn-row">
+                <button id="chats-backfill-all-btn" class="btn btn-secondary btn-sm">补抓已配置频道</button>
+              </div>
+            </div>
+
+            <div id="watched-chats-chips" class="chip-list"></div>
+
+            <form id="manual-chat-form" class="inline-form">
+              <input
+                id="manual-chat-input"
+                type="text"
+                placeholder="手动添加频道用户名（@example）或数字 ID（-1001234567890）"
+              />
+              <button type="submit" class="btn btn-secondary">添加</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title-row">
+                <h3>Telegram 会话列表</h3>
+                <span id="dialogs-count-badge" class="badge muted">0</span>
+              </div>
+              <div class="btn-row">
+                <button id="dialogs-refresh-btn" class="btn btn-secondary btn-sm">刷新会话列表</button>
+              </div>
+            </div>
+
+            <div class="toolbar">
+              <input id="dialogs-search" type="search" placeholder="搜索群组名、@用户名或数字 ID..." />
+              <div class="pill-group" id="dialogs-type-filter">
+                <button class="pill active" data-type="all">全部</button>
+                <button class="pill" data-type="watched">已监听</button>
+                <button class="pill" data-type="channel">频道</button>
+                <button class="pill" data-type="supergroup">超级群</button>
+                <button class="pill" data-type="group">群组</button>
+                <button class="pill" data-type="user">私聊</button>
+              </div>
+            </div>
+
+            <div id="dialogs-container" class="dialogs-grid"></div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE: DOWNLOADS ==================== -->
+        <section id="page-downloads" class="page">
+          <div class="card">
+            <form id="dl-link-form" class="inline-form">
+              <input
+                id="dl-link-input"
+                type="text"
+                placeholder="粘贴一条或多条 Telegram 消息链接直接下载到 NAS（如 https://t.me/channel/12345 或 https://t.me/c/123456/78）"
+              />
+              <button type="submit" class="btn btn-primary" id="dl-link-submit">链接直下</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="toolbar wrap">
+              <div class="pill-group" id="dl-status-filter">
+                <button class="pill active" data-status="">全部</button>
+                <button class="pill" data-status="done">已完成</button>
+                <button class="pill" data-status="downloading">下载中</button>
+                <button class="pill" data-status="failed">失败</button>
+                <button class="pill" data-status="duplicate">重复</button>
+                <button class="pill" data-status="skipped">已跳过</button>
+              </div>
+
+              <div class="toolbar-right">
+                <select id="dl-chat-filter" aria-label="按频道筛选">
+                  <option value="">全部频道</option>
+                </select>
+                <input id="dl-search-input" type="search" placeholder="搜索文件名、频道、消息 ID、错误..." />
+                <button id="dl-refresh-btn" class="btn btn-secondary btn-sm">刷新</button>
+                <button id="dl-retry-all-btn" class="btn btn-warning btn-sm">重试全部失败</button>
+              </div>
+            </div>
+
+            <div id="retry-batch-banner" class="inline-alert info hidden"></div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>文件 / 详情</th>
+                    <th>来源频道</th>
+                    <th>大小</th>
+                    <th>状态</th>
+                    <th>更新时间</th>
+                    <th class="align-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="downloads-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="pagination-bar">
+              <span id="dl-page-info" class="muted tabular">共 0 条记录</span>
+              <div class="btn-row">
+                <button id="dl-prev-btn" class="btn btn-ghost btn-sm" disabled>上一页</button>
+                <button id="dl-next-btn" class="btn btn-ghost btn-sm" disabled>下一页</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE: TELEGRAM ACCOUNT ==================== -->
+        <section id="page-account" class="page">
+          <!-- Unconfigured API Credentials Quick Card -->
+          <div id="account-no-creds" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>尚未配置 Telegram API 凭据</h3>
+                <p class="muted sm">请先前往 <a href="https://my.telegram.org" target="_blank" rel="noopener">my.telegram.org</a> 获取 <code>api_id</code> 和 <code>api_hash</code>，填写保存后即可在此登录。</p>
+              </div>
+            </div>
+            <form id="quick-creds-form" class="form-grid">
+              <label class="field">
+                <span>API ID</span>
+                <input id="quick-api-id" type="number" placeholder="例如 123456" required />
+              </label>
+              <label class="field">
+                <span>API Hash</span>
+                <input id="quick-api-hash" type="password" placeholder="32 位十六进制字符串" required />
+              </label>
+              <label class="field span-2">
+                <span>代理地址（可选，若当前网络无法直连 Telegram）</span>
+                <input id="quick-proxy-url" type="text" placeholder="例如 socks5://xray:10808 或 http://192.168.1.10:7890" />
+              </label>
+              <div class="span-2 btn-row">
+                <button type="submit" class="btn btn-primary">保存并连接 Telegram</button>
+                <button type="button" class="btn btn-ghost" data-goto="settings">前往完整设置</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Connection Error Card -->
+          <div id="account-conn-error" class="inline-alert error hidden">
+            <div>
+              <strong>Telegram 连接异常</strong>
+              <p id="account-conn-error-text"></p>
+            </div>
+            <div class="btn-row">
+              <button id="account-reconnect-btn" class="btn btn-secondary btn-sm">重试连接</button>
+              <button class="btn btn-ghost btn-sm" data-goto="settings">检查代理设置</button>
+            </div>
+          </div>
+
+          <!-- Logged-In Profile Card -->
+          <div id="account-profile-card" class="card hidden">
+            <div class="profile-layout">
+              <div class="profile-avatar" id="profile-avatar">TG</div>
+              <div class="profile-info">
+                <div class="profile-title-row">
+                  <h3 id="profile-name">-</h3>
+                  <span class="badge success">已登录</span>
+                </div>
+                <p class="muted" id="profile-meta">-</p>
+                <div class="meta-pills">
+                  <span class="meta-pill">ID: <code id="profile-id">-</code></span>
+                  <span class="meta-pill">手机号: <code id="profile-phone">-</code></span>
+                  <span class="meta-pill">代理: <code id="profile-proxy">直连</code></span>
+                </div>
+              </div>
+              <div class="profile-actions">
+                <button id="profile-reconnect-btn" class="btn btn-secondary btn-sm">重新连接</button>
+                <button id="profile-logout-btn" class="btn btn-danger btn-sm">退出 Telegram 登录</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Login Wizard Card -->
+          <div id="account-login-wizard" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>登录 Telegram 个人账号</h3>
+                <p class="muted sm">Session 文件将保存在本地数据目录，重启容器后无需重复登录。</p>
+              </div>
+              <div class="pill-group" id="login-mode-tabs">
+                <button class="pill active" data-mode="phone">手机号验证码</button>
+                <button class="pill" data-mode="qr">二维码扫码</button>
+              </div>
+            </div>
+
+            <!-- Phone Flow -->
+            <div id="login-panel-phone" class="login-panel">
+              <div class="wizard-steps">
+                <span class="w-step active" data-step="1">1. 手机号</span>
+                <span class="w-sep">→</span>
+                <span class="w-step" data-step="2">2. 验证码</span>
+                <span class="w-sep">→</span>
+                <span class="w-step" data-step="3">3. 两步验证</span>
+              </div>
+
+              <form id="tg-phone-form" class="form-stack narrow">
+                <label class="field">
+                  <span>国际格式手机号</span>
+                  <input id="tg-phone-input" type="tel" placeholder="+8613800138000" required />
+                  <small class="hint">请带上国家区号，验证码通常会发送到你的 Telegram 客户端中。</small>
+                </label>
+                <button type="submit" class="btn btn-primary" id="tg-send-code-btn">发送验证码</button>
+              </form>
+
+              <form id="tg-code-form" class="form-stack narrow hidden">
+                <div class="inline-alert info">
+                  验证码已发送到 <strong id="tg-code-phone"></strong>（请检查 Telegram App 通知或短信）。
+                </div>
+                <label class="field">
+                  <span>登录验证码</span>
+                  <input id="tg-code-input" type="text" inputmode="numeric" placeholder="输入 5 位数字验证码" required />
+                </label>
+                <div class="btn-row">
+                  <button type="submit" class="btn btn-primary" id="tg-verify-code-btn">验证并登录</button>
+                  <button type="button" class="btn btn-ghost" id="tg-back-phone-btn">返回修改手机号</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- QR Flow -->
+            <div id="login-panel-qr" class="login-panel hidden">
+              <div class="qr-box">
+                <div id="qr-canvas" class="qr-canvas">
+                  <p class="muted">点击下方按钮生成 Telegram 登录二维码</p>
+                </div>
+                <div class="qr-meta">
+                  <p id="qr-status-text" class="muted">打开手机 Telegram → 设置 → 设备 → 连接桌面设备 → 扫描二维码</p>
+                  <button id="qr-start-btn" class="btn btn-primary">生成 / 刷新二维码</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Shared 2FA Password Panel -->
+            <form id="tg-2fa-form" class="form-stack narrow hidden">
+              <div class="inline-alert warning">
+                你的账号开启了 Telegram 两步验证（2FA），请输入云端密码完成登录。
+              </div>
+              <label class="field">
+                <span>两步验证密码</span>
+                <input id="tg-2fa-input" type="password" placeholder="请输入 2FA 密码" required />
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="tg-verify-2fa-btn">提交密码</button>
+                <button type="button" class="btn btn-ghost" id="tg-2fa-cancel-btn">重新开始</button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE: LOGS ==================== -->
+        <section id="page-logs" class="page">
+          <div class="card logs-card">
+            <div class="toolbar wrap">
+              <div class="pill-group" id="log-level-filter">
+                <button class="pill active" data-level="ALL">全部</button>
+                <button class="pill" data-level="INFO">INFO</button>
+                <button class="pill" data-level="WARNING">WARNING</button>
+                <button class="pill" data-level="ERROR">ERROR</button>
+                <button class="pill" data-level="DEBUG">DEBUG</button>
+              </div>
+              <div class="toolbar-right">
+                <input id="log-search-input" type="search" placeholder="过滤日志关键字..." />
+                <label class="check-inline">
+                  <input type="checkbox" id="log-autoscroll" checked />
+                  <span>自动滚动</span>
+                </label>
+                <button id="log-pause-btn" class="btn btn-secondary btn-sm">暂停滚动</button>
+                <button id="log-clear-btn" class="btn btn-ghost btn-sm">清空</button>
+                <button id="log-export-btn" class="btn btn-ghost btn-sm">导出</button>
+              </div>
+            </div>
+
+            <div id="log-viewport" class="log-viewport" role="log" aria-live="off"></div>
+          </div>
+        </section>
+
+        <!-- ==================== PAGE: SETTINGS ==================== -->
+        <section id="page-settings" class="page">
+          <form id="settings-form" class="settings-stack">
+            <!-- Telegram & Paths -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Telegram API 与存储路径</h3>
+                  <p class="muted sm">配置文件路径：<code id="cfg-path-display">-</code></p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>API ID</span>
+                  <input id="cfg-api-id" type="number" placeholder="123456" />
+                </label>
+                <label class="field">
+                  <span>API Hash <small id="cfg-api-hash-status" class="muted"></small></span>
+                  <input id="cfg-api-hash" type="password" placeholder="留空则保持当前值不变" />
+                </label>
+                <label class="field">
+                  <span>Session 文件路径</span>
+                  <input id="cfg-session" type="text" />
+                </label>
+                <label class="field">
+                  <span>SQLite 状态库路径</span>
+                  <input id="cfg-db" type="text" />
+                </label>
+              </div>
+            </div>
+
+            <!-- Download Options -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>下载与目录归档策略</h3>
+                  <p class="muted sm">控制 NAS 保存路径、并发数、大小过滤与去重规则。</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>NAS 目标目录 (destination)</span>
+                  <input id="cfg-destination" type="text" />
+                </label>
+                <label class="field">
+                  <span>临时下载目录 (tmp_dir)</span>
+                  <input id="cfg-tmp-dir" type="text" />
+                </label>
+                <label class="field">
+                  <span>并发下载数 (workers)</span>
+                  <input id="cfg-workers" type="number" min="1" max="16" />
+                </label>
+                <label class="field">
+                  <span>默认补抓条数 (history_limit)</span>
+                  <input id="cfg-history-limit" type="number" min="0" />
+                </label>
+                <label class="field">
+                  <span>最小文件限制 (MB，0 为不限)</span>
+                  <input id="cfg-min-mb" type="number" min="0" step="0.1" />
+                </label>
+                <label class="field">
+                  <span>最大文件限制 (MB，0 为不限)</span>
+                  <input id="cfg-max-mb" type="number" min="0" step="0.1" />
+                </label>
+
+                <div class="field span-2">
+                  <span>目录与文件名模板 (layout)</span>
+                  <input id="cfg-layout" type="text" />
+                  <div class="template-vars">
+                    <span class="muted sm">点击插入变量：</span>
+                    <button type="button" class="var-chip" data-var="{chat_title}">{chat_title}</button>
+                    <button type="button" class="var-chip" data-var="{chat_id}">{chat_id}</button>
+                    <button type="button" class="var-chip" data-var="{date:%Y-%m}">{date:%Y-%m}</button>
+                    <button type="button" class="var-chip" data-var="{message_id}">{message_id}</button>
+                    <button type="button" class="var-chip" data-var="{filename}">{filename}</button>
+                    <button type="button" class="var-chip" data-var="{ext}">{ext}</button>
+                  </div>
+                  <div class="layout-preview">预览：<code id="cfg-layout-preview">示例频道/2026-06/12345_clip.mp4</code></div>
+                </div>
+
+                <label class="field span-2">
+                  <span>视频扩展名白名单（逗号分隔）</span>
+                  <input id="cfg-extensions" type="text" placeholder=".mp4, .mkv, .mov, .webm" />
+                </label>
+
+                <div class="toggle-grid span-2">
+                  <label class="toggle-row">
+                    <div>
+                      <strong>启动时扫描历史消息 (scan_on_start)</strong>
+                      <span class="muted sm">服务启动后自动扫描一次最近消息</span>
+                    </div>
+                    <input type="checkbox" id="cfg-scan-on-start" class="switch" />
+                  </label>
+                  <label class="toggle-row">
+                    <div>
+                      <strong>按媒体 ID 去重 (dedupe_by_media)</strong>
+                      <span class="muted sm">同一视频在多个群转发时不重复下载</span>
+                    </div>
+                    <input type="checkbox" id="cfg-dedupe" class="switch" />
+                  </label>
+                  <label class="toggle-row">
+                    <div>
+                      <strong>覆盖同名文件 (overwrite)</strong>
+                      <span class="muted sm">目标路径已存在时强制覆盖</span>
+                    </div>
+                    <input type="checkbox" id="cfg-overwrite" class="switch" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Network & Proxy -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>网络与代理设置</h3>
+                  <p class="muted sm">支持直连、HTTP/SOCKS 代理或内置 Xray Sidecar。</p>
+                </div>
+                <button type="button" id="cfg-test-proxy-btn" class="btn btn-secondary btn-sm">测试连通性</button>
+              </div>
+              <div class="form-grid">
+                <label class="field span-2">
+                  <span>代理地址 (proxy_url，留空则直连)</span>
+                  <input id="cfg-proxy-url" type="text" placeholder="socks5://xray:10808 或 http://192.168.1.10:7890" />
+                </label>
+                <div class="span-2 toggle-row">
+                  <div>
+                    <strong>远程 DNS 解析 (proxy_rdns)</strong>
+                    <span class="muted sm">通过代理服务器解析 Telegram 域名（推荐开启）</span>
+                  </div>
+                  <input type="checkbox" id="cfg-proxy-rdns" class="switch" />
+                </div>
+                <div id="proxy-test-result" class="inline-alert hidden span-2"></div>
+              </div>
+            </div>
+
+            <!-- WebUI & Logging -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>WebUI 与安全</h3>
+                  <p class="muted sm">配置面板鉴权密码、日志级别与自动监听行为。</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>日志级别</span>
+                  <select id="cfg-log-level">
+                    <option value="DEBUG">DEBUG</option>
+                    <option value="INFO">INFO</option>
+                    <option value="WARNING">WARNING</option>
+                    <option value="ERROR">ERROR</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Xray 配置文件路径</span>
+                  <input id="cfg-xray-path" type="text" />
+                </label>
+                <label class="field">
+                  <span>监听地址 (重启生效)</span>
+                  <input id="cfg-web-host" type="text" />
+                </label>
+                <label class="field">
+                  <span>WebUI 端口 (重启生效)</span>
+                  <input id="cfg-web-port" type="number" min="1" max="65535" />
+                </label>
+                <div class="span-2 toggle-row">
+                  <div>
+                    <strong>启动 WebUI 时自动开启消息监听</strong>
+                    <span class="muted sm">已登录且存在监听频道时自动运行后台监听</span>
+                  </div>
+                  <input type="checkbox" id="cfg-auto-start" class="switch" />
+                </div>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="password-panel">
+                <div class="password-head">
+                  <div>
+                    <strong>访问密码保护</strong>
+                    <p id="cfg-pwd-status" class="muted sm">当前状态：-</p>
+                  </div>
+                </div>
+                <div id="cfg-pwd-controls" class="inline-form">
+                  <input id="cfg-new-password" type="password" placeholder="设置或修改 WebUI 密码（至少 4 位）" />
+                  <button type="button" id="cfg-set-pwd-btn" class="btn btn-secondary">更新密码</button>
+                  <button type="button" id="cfg-clear-pwd-btn" class="btn btn-ghost">关闭密码保护</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Telegram Bot & Mini App -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title-row">
+                    <h3>Telegram Bot 与 Mini App</h3>
+                    <span id="cfg-bot-status-badge" class="badge muted">未启用</span>
+                  </div>
+                  <p id="cfg-bot-status-desc" class="muted sm">通过 @BotFather 创建 Bot 后，可在 Telegram 内遥控补抓、转发视频直下（突破 20MB）、接收推送通知及打开手机端 Mini App。</p>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="cfg-bot-test-btn" class="btn btn-secondary btn-sm">测试推送</button>
+                  <button type="button" id="cfg-bot-reconnect-btn" class="btn btn-ghost btn-sm">重启 Bot</button>
+                  <a href="/miniapp" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">预览 Mini App</a>
+                </div>
+              </div>
+
+              <div class="form-grid">
+                <div class="span-2 toggle-row">
+                  <div>
+                    <strong>启用 Telegram Bot 服务</strong>
+                    <span class="muted sm">与当前 WebUI 共用代理与下载队列（单进程 MTProto 运行）</span>
+                  </div>
+                  <input type="checkbox" id="cfg-bot-enabled" class="switch" />
+                </div>
+
+                <label class="field">
+                  <span>Bot Token <small id="cfg-bot-token-status" class="muted"></small></span>
+                  <input id="cfg-bot-token" type="password" placeholder="留空则保持当前 Token 不变（来自 @BotFather）" />
+                </label>
+                <label class="field">
+                  <span>Mini App 公网 HTTPS 地址 (miniapp_url)</span>
+                  <input id="cfg-bot-miniapp-url" type="text" placeholder="https://your-domain.example.com/miniapp" />
+                  <small class="hint">Telegram 要求 Mini App 必须使用 HTTPS（如 Cloudflare Tunnel / Nginx 反代）。</small>
+                </label>
+                <label class="field span-2">
+                  <span>授权用户白名单 (allowed_user_ids，逗号分隔，留空则自动仅放行当前登录的个人账号)</span>
+                  <input id="cfg-bot-allowed-users" type="text" placeholder="例如 123456789, 987654321（留空自动放行 me.id）" />
+                  <small id="cfg-bot-effective-users" class="hint"></small>
+                </label>
+
+                <div class="toggle-grid span-2">
+                  <label class="toggle-row">
+                    <div>
+                      <strong>转发视频 / 发送 t.me 链接直下到 NAS</strong>
+                      <span class="muted sm">走 MTProto 协议直接下载，突破 Telegram Bot API 20MB 限制</span>
+                    </div>
+                    <input type="checkbox" id="cfg-bot-direct" class="switch" />
+                  </label>
+                  <label class="toggle-row">
+                    <div>
+                      <strong>新视频归档完成推送</strong>
+                      <span class="muted sm">实时监听下载完成后推送到 Telegram（批量补抓时自动聚合防刷屏）</span>
+                    </div>
+                    <input type="checkbox" id="cfg-bot-notify-done" class="switch" />
+                  </label>
+                  <label class="toggle-row">
+                    <div>
+                      <strong>下载失败告警通知</strong>
+                      <span class="muted sm">失败时附带「一键重试」内联按钮</span>
+                    </div>
+                    <input type="checkbox" id="cfg-bot-notify-fail" class="switch" />
+                  </label>
+                  <label class="toggle-row">
+                    <div>
+                      <strong>历史补抓完成汇总报告</strong>
+                      <span class="muted sm">补抓结束推送扫描/下载/失败总览</span>
+                    </div>
+                    <input type="checkbox" id="cfg-bot-notify-bf" class="switch" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-submit-bar">
+              <span class="muted sm">修改 Telegram 或代理设置保存后会自动重连客户端。</span>
+              <button type="submit" class="btn btn-primary" id="settings-save-btn">保存全部设置</button>
+            </div>
+          </form>
+
+          <!-- Xray VLESS Config Generator (independent form) -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>内置 Xray VLESS 配置生成器</h3>
+                <p class="muted sm">粘贴 VLESS 链接即可生成 <code>xray-config.json</code>，配合 <code>docker compose --profile xray up -d</code> 使用。</p>
+              </div>
+              <span id="xray-status-badge" class="badge muted">未生成</span>
+            </div>
+
+            <div id="xray-summary-box" class="inline-alert info hidden"></div>
+
+            <form id="xray-form" class="form-grid">
+              <label class="field span-2">
+                <span>VLESS 节点链接</span>
+                <input id="xray-vless-link" type="password" placeholder="vless://uuid@example.com:443?encryption=none&security=tls&type=ws&path=%2F#name" required />
+              </label>
+              <label class="field">
+                <span>入站监听地址</span>
+                <input id="xray-listen" type="text" value="0.0.0.0" />
+              </label>
+              <label class="field">
+                <span>SOCKS5 端口</span>
+                <input id="xray-socks-port" type="number" value="10808" />
+              </label>
+              <label class="field">
+                <span>HTTP 端口</span>
+                <input id="xray-http-port" type="number" value="10809" />
+              </label>
+              <label class="field">
+                <span>自动应用代理</span>
+                <select id="xray-apply-proxy">
+                  <option value="socks5://xray:10808">Docker Sidecar (socks5://xray:10808)</option>
+                  <option value="socks5://127.0.0.1:10808">本机 Xray (socks5://127.0.0.1:10808)</option>
+                  <option value="">仅生成配置，不修改当前代理</option>
+                </select>
+              </label>
+              <div class="span-2">
+                <button type="submit" class="btn btn-primary" id="xray-generate-btn">生成 Xray 配置</button>
+              </div>
+            </form>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: BACKFILL ==================== -->
+  <div id="modal-backfill" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-backfill-title">
+    <div class="modal-backdrop" data-close-modal="modal-backfill"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-backfill-title">补抓历史视频</h3>
+        <button class="icon-btn" data-close-modal="modal-backfill" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <form id="backfill-form" class="modal-body form-stack">
+        <label class="field">
+          <span>每个频道扫描的消息数量上限</span>
+          <input id="bf-limit-input" type="number" min="1" max="500000" value="500" required />
+          <div class="preset-row">
+            <button type="button" class="pill preset-limit" data-limit="100">100</button>
+            <button type="button" class="pill preset-limit" data-limit="500">500</button>
+            <button type="button" class="pill preset-limit" data-limit="1000">1,000</button>
+            <button type="button" class="pill preset-limit" data-limit="5000">5,000</button>
+            <button type="button" class="pill preset-limit" data-limit="10000">10,000</button>
+          </div>
+        </label>
+
+        <div class="field">
+          <span>目标频道范围</span>
+          <div id="bf-chat-list" class="bf-chat-list"></div>
+          <small class="hint">默认补抓全部已配置频道，也可以只勾选单个频道进行补抓。</small>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-backfill">取消</button>
+          <button type="submit" class="btn btn-primary" id="bf-submit-btn">开始补抓</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: VIDEO PREVIEW ==================== -->
+  <div id="modal-preview" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-preview-title">
+    <div class="modal-backdrop" data-close-modal="modal-preview"></div>
+    <div class="modal-dialog lg">
+      <div class="modal-header">
+        <div class="preview-title-wrap">
+          <h3 id="modal-preview-title">视频预览</h3>
+          <p id="modal-preview-meta" class="muted sm"></p>
+        </div>
+        <button class="icon-btn" data-close-modal="modal-preview" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <video id="preview-video" class="preview-video" controls playsinline></video>
+      </div>
+      <div class="modal-footer">
+        <a id="preview-download-link" class="btn btn-secondary" download>下载视频到本地</a>
+        <button type="button" class="btn btn-primary" data-close-modal="modal-preview">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: DELETE RECORD ==================== -->
+  <div id="modal-delete" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-delete-title">
+    <div class="modal-backdrop" data-close-modal="modal-delete"></div>
+    <div class="modal-dialog sm">
+      <div class="modal-header">
+        <h3 id="modal-delete-title">删除下载记录</h3>
+        <button class="icon-btn" data-close-modal="modal-delete" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body form-stack">
+        <p>确定要删除记录 <strong id="delete-record-name"></strong> 吗？删除记录后，下次补抓时可能会重新下载该视频。</p>
+        <label class="check-card danger">
+          <input type="checkbox" id="delete-local-file-check" />
+          <div>
+            <strong>同时删除 NAS 磁盘上的视频文件</strong>
+            <span class="muted sm">此操作不可恢复，请谨慎勾选。</span>
+          </div>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-delete">取消</button>
+          <button type="button" class="btn btn-danger" id="confirm-delete-btn">确认删除</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

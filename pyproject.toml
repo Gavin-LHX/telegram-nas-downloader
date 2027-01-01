@@ -11,7 +11,10 @@ requires-python = ">=3.10"
 dependencies = [
     "PyYAML>=6.0.2",
     "python-socks[asyncio]>=2.7",
+    "segno>=1.6,<2",
+    "starlette>=0.40,<2",
     "telethon>=1.43,<2",
+    "uvicorn>=0.32,<1",
 ]
 
 [project.scripts]
@@ -23,3 +26,6 @@ Repository = "https://github.com/Gavin-LHX/telegram-nas-downloader"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+tg_nas_downloader = ["web/static/*"]

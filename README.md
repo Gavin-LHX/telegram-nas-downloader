@@ -6,15 +6,17 @@
 
 ## 主要功能
 
-- 监听指定 Telegram 群组/频道的新消息，发现视频后自动下载。
-- 支持按历史消息补抓视频，适合第一次部署时批量归档。
+- 内置现代化 **WebUI 控制面板**（默认端口 `8080`），单进程同时运行 WebUI 与后台下载监听。
+- 内置 **Telegram Bot 与专属移动端 Mini App（`/miniapp`）**：支持 Bot 命令遥控、转发视频或发送 `t.me` 链接直下到 NAS（走 MTProto 突破 20MB 限制）、完成/失败/补抓主动推送、智能白名单及 `initData` 免密自动登录。
+- 支持在浏览器中直接完成 Telegram 登录（手机号验证码 / 两步验证 2FA / 二维码扫码），无需命令行交互。
+- 可视化浏览并勾选要监听的 Telegram 群组/频道，保存后自动热重载监听，无需重启容器。
+- 实时展示下载进度、下载速率、剩余时间、NAS 磁盘空间、频道归档分布与流式运行日志（SSE）。
+- 支持历史消息补抓（可选频道与条数，支持中途停止）、下载记录检索、在线视频预览与失败任务一键重试。
+- 可选 WebUI 访问密码保护（通过 `WEBUI_PASSWORD` 或 `config.yaml` 开启，未配置时局域网免密直进）。
 - 使用 SQLite 记录下载状态，重启后不会重复下载已完成文件。
 - 支持按频道名、年月、消息 ID、原文件名生成 NAS 目录结构。
-- 支持 Docker Compose，适合部署在 NAS、小主机、VPS 或海外云平台。
-- 支持无代理直连 Telegram。
-- 支持 HTTP/SOCKS 代理。
-- 可选集成 Xray，把 VLESS 链接转换成容器内 SOCKS/HTTP 代理。
-- 遇到下载中断后可以重新运行补抓命令继续处理。
+- 支持无代理直连、HTTP/SOCKS 代理，以及内置 Xray VLESS 配置生成器。
+- 完整保留原有 CLI 命令（`auth`、`list-chats`、`backfill`、`run`、`xray-config`）。
 
 ## 项目结构
 
@@ -84,6 +86,70 @@ api_hash
 ```
 
 它们会用于 `.env`。
+
+## WebUI 控制面板（默认模式）
+
+Docker Compose 默认使用 `telegram-nas -c /data/config.yaml web` 启动，同时运行 WebUI 面板与后台下载服务，无需先手动编辑频道列表即可直接启动：
+
+```bash
+cp .env.example .env
+mkdir -p data
+cp config.docker.example.yaml data/config.yaml
+docker compose up -d --build
+```
+
+启动后在浏览器访问：
+
+```text
+http://<你的NAS或服务器IP>:8080
+```
+
+在网页中按向导完成以下操作即可开始自动归档：
+
+1. 在 **系统设置** 或 **Telegram 账号** 页填写 `api_id`、`api_hash`（若已在 `.env` 中配置会自动读取）以及可选代理 / Xray VLESS 配置。
+2. 在 **Telegram 账号** 页通过「手机号验证码 + 2FA」或「二维码扫码」完成登录。
+3. 在 **频道与群组** 页刷新并勾选需要监听的频道/群组，点击 **保存并热重载监听**。
+4. 如需补抓历史视频，点击右上角 **历史补抓** 选择频道和条数即可。
+
+### 开启 WebUI 访问密码（可选）
+
+如果只在家用局域网访问，保持 `WEBUI_PASSWORD` 和 `web.password` 为空即可免密进入。如果需要暴露给反向代理或公网，建议在 `.env` 中设置密码：
+
+```env
+WEBUI_PORT=8080
+WEBUI_PASSWORD=your_strong_password
+```
+
+也可以在 WebUI 的 **系统设置 → WebUI 与安全** 中在线设置或关闭密码（若已通过环境变量 `WEBUI_PASSWORD` 指定，则环境变量优先生效）。
+
+## Telegram Bot 与 Mini App
+
+除了桌面端 WebUI，你还可以启用内置的 **Telegram Bot** 与专属手机端 **Mini App**（`/miniapp`），无需离开 Telegram 就能遥控 NAS 下载。
+
+### 1. 创建并启用 Bot
+
+1. 在 Telegram 中找到 `@BotFather`，发送 `/newbot` 创建机器人并拿到 `Bot Token`。
+2. 在 WebUI 的 **系统设置 → Telegram Bot 与 Mini App** 中开启 Bot 并填入 Token，或在 `.env` 中配置：
+
+```env
+TELEGRAM_BOT_TOKEN=123456789:your_bot_token
+# 可选：留空时自动仅放行当前登录的个人 Telegram 账号（me.id）
+# TELEGRAM_BOT_ALLOWED_USERS=123456789
+# 可选：Mini App 公网 HTTPS 地址（通过 Cloudflare Tunnel / Nginx / Caddy 反代）
+# TELEGRAM_MINIAPP_URL=https://tgnas.example.com/miniapp
+```
+
+> 安全提示：如需将 WebUI/Mini App 暴露到公网 HTTPS，建议同时设置 `WEBUI_PASSWORD` 保护桌面端 `/`；从 Telegram 客户端内打开 `/miniapp` 时会自动通过 Telegram `initData` HMAC-SHA256 验签 + 白名单免密进入。
+
+### 2. Bot 支持的能力
+
+- **常用命令**：`/start`（控制菜单与按钮）、`/app`（打开 Mini App）、`/status`（实时下载进度与磁盘剩余）、`/stats`（归档统计）、`/chats`（监听频道）、`/backfill 500`（补抓历史）、`/stopbackfill`、`/pause`、`/resume`、`/retry`（批量重试失败）、`/recent`（最近记录）、`/id`（查看自身 User ID）。
+- **转发视频 / 链接直下**：直接把视频转发给 Bot（走 Telethon MTProto，突破 Bot API 20MB 限制，支持最大 2GB），或发送 `https://t.me/channel/123`、`https://t.me/c/1234567890/45` 链接，自动通过个人账号拉取并归档到 NAS。
+- **主动推送通知**：支持实时监听下载完成通知（批量补抓时自动聚合避免刷屏）、失败告警（附带一键重试内联按钮）以及补抓完成汇总报告。
+
+### 3. 配置 Mini App 菜单按钮
+
+填写以 `https://` 开头的 `miniapp_url`（例如 `https://tgnas.example.com/miniapp`）后，Bot 会自动把聊天输入框左侧的菜单按钮绑定到 Mini App，同时 `/start` 和 `/app` 也会附带「打开 Mini App 控制台」按钮。你也可以随时在浏览器中访问 `http://<NAS_IP>:8080/miniapp` 预览移动端界面。
 
 ## Docker 部署：无代理直连
 
@@ -335,6 +401,8 @@ Copy-Item config.example.yaml config.yaml
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -e .
 
+.\.venv\Scripts\telegram-nas -c config.yaml web --port 8080
+# 或使用纯命令行模式：
 .\.venv\Scripts\telegram-nas -c config.yaml auth
 .\.venv\Scripts\telegram-nas -c config.yaml list-chats
 .\.venv\Scripts\telegram-nas -c config.yaml backfill --limit 500

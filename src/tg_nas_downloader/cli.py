@@ -23,6 +23,18 @@ def main() -> None:
     subparsers.add_parser("auth", help="Log in and create/update the Telegram session file.")
     subparsers.add_parser("run", help="Scan optional recent history, then keep listening for new videos.")
 
+    web_cmd = subparsers.add_parser(
+        "web",
+        help="Start the WebUI control panel together with the background Telegram downloader.",
+    )
+    web_cmd.add_argument("--host", default=None, help="Bind address (defaults to config/WEBUI_HOST or 0.0.0.0).")
+    web_cmd.add_argument("--port", type=int, default=None, help="Listen port (defaults to config/WEBUI_PORT or 8080).")
+    web_cmd.add_argument(
+        "--no-auto-start",
+        action="store_true",
+        help="Do not automatically start listening for new messages on startup.",
+    )
+
     backfill = subparsers.add_parser("backfill", help="Download videos from recent chat history, then exit.")
     backfill.add_argument("--limit", type=int, default=None, help="Messages to scan per chat. Defaults to config.")
 
@@ -42,6 +54,10 @@ def main() -> None:
         run_xray_config_command(args, Path(args.config))
         return
 
+    if args.command == "web":
+        run_web_command(args, Path(args.config))
+        return
+
     try:
         config = load_config(args.config)
     except ConfigError as exc:
@@ -49,6 +65,41 @@ def main() -> None:
 
     configure_logging(config.logging.level)
     asyncio.run(run_command(args.command, Path(args.config), args, config))
+
+
+def run_web_command(args: argparse.Namespace, config_path: Path) -> None:
+    import uvicorn
+
+    from .web import DownloaderService, create_app
+
+    try:
+        service = DownloaderService(
+            config_path,
+            auto_start_listener=False if args.no_auto_start else None,
+        )
+    except ConfigError as exc:
+        raise SystemExit(f"Config error: {exc}") from exc
+
+    configure_logging(service.config.logging.level)
+    host = args.host or service.config.web.host
+    port = args.port or service.config.web.port
+    auth_mode = "password protected" if service.auth.enabled else "open (no password configured)"
+    logging.getLogger(__name__).info(
+        "WebUI listening on http://%s:%s (%s)",
+        host,
+        port,
+        auth_mode,
+    )
+
+    app = create_app(service)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_config=None,
+        timeout_keep_alive=15,
+        backlog=64,
+    )
 
 
 async def run_command(command: str, config_path: Path, args: argparse.Namespace, config) -> None:
@@ -62,6 +113,7 @@ async def run_command(command: str, config_path: Path, args: argparse.Namespace,
         config.telegram.api_id,
         config.telegram.api_hash,
         proxy=proxy,
+        entity_cache_limit=500,
     )
 
     async with client:
