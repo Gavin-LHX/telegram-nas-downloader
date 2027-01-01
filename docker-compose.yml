@@ -3,13 +3,19 @@ services:
     build: .
     container_name: telegram-nas-downloader
     restart: unless-stopped
+    # Optional low-RAM cap for small NAS devices (Rust runtime typically uses ~10-20 MB idle RSS):
+    # mem_limit: 128m
+    environment:
+      - MALLOC_ARENA_MAX=2
     env_file:
       - .env
+    ports:
+      - "${WEBUI_PORT:-8080}:8080"
     volumes:
       - ./data:/data
       # Change the left side to your NAS video folder.
       - /volume1/video/telegram:/downloads
-    command: ["telegram-nas", "-c", "/data/config.yaml", "run"]
+    command: ["telegram-nas", "-c", "/data/config.yaml", "web"]
 
   xray:
     image: ghcr.io/xtls/xray-core:latest

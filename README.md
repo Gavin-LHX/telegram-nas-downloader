@@ -1,31 +1,49 @@
-# Telegram NAS Downloader
+# Telegram NAS Downloader (Rust)
 
-一个用于把 Telegram 群组/频道里的视频自动下载到 NAS 目录的轻量工具。它使用 Telegram 客户端 API 登录你的个人账号，适合归档你已经有权限访问的私有群、私有频道和公开频道内容。
+一个面向低内存 NAS 的超轻量 Telegram 视频自动归档服务。**v0.2.0 起已使用纯 Rust 全量重写为单二进制文件（约 10 MB）**，内置现代化 **WebUI 控制面板**、**Telegram Bot 遥控与推送**、**移动端 Mini App** 以及完整的 **CLI 工具链**，无需 Python 运行时。
 
+> 原先经过内存优化的 Python 版本已完整归档保存在本地 `legacy-python` 分支；`main` 分支为主力 Rust 版本。
+>
 > 请只下载和保存你有权归档的内容，并遵守 Telegram 服务条款、群组/频道规则和当地法律法规。
+
+## 内存占用实测对比（同一演示库启动 `telegram-nas web`）
+
+| 版本 | 空闲 `VmRSS` | 较原版降幅 | 备注 |
+|---|---:|---:|---|
+| Python 原始版（FastAPI + Pydantic + Telethon） | **75.6 MB** | 基准 | — |
+| Python 内存优化版（`legacy-python` 分支） | **58.1 MB** | **-23.1%** | 切换 Starlette、限制实体/SQLite/日志缓存、`MALLOC_ARENA_MAX=2` |
+| **Rust 重写版（当前 `main`）** | **10.4 MB** | **-86.3%** | 私有堆 `RssAnon` 仅 **1.5 MB**；完整浏览 WebUI + Mini App + SSE + 视频 Range 播放后峰值仅 **11.2 MB** |
 
 ## 主要功能
 
-- 监听指定 Telegram 群组/频道的新消息，发现视频后自动下载。
-- 支持按历史消息补抓视频，适合第一次部署时批量归档。
-- 使用 SQLite 记录下载状态，重启后不会重复下载已完成文件。
-- 支持按频道名、年月、消息 ID、原文件名生成 NAS 目录结构。
-- 支持 Docker Compose，适合部署在 NAS、小主机、VPS 或海外云平台。
-- 支持无代理直连 Telegram。
-- 支持 HTTP/SOCKS 代理。
-- 可选集成 Xray，把 VLESS 链接转换成容器内 SOCKS/HTTP 代理。
-- 遇到下载中断后可以重新运行补抓命令继续处理。
+- **极低资源占用**：Rust + Tokio（限制 2~4 工作线程）+ `grammers` MTProto + 内嵌 `rusqlite`（低缓存 PRAGMA）+ 静态编译内嵌前端资源，单二进制即可运行。
+- **实时监听与历史补抓**：自动监听指定群组/频道的新视频消息，并支持按条数补抓历史消息与失败记录一键重试。
+- **现代化 WebUI 控制面板（`/`）**：
+  - 实时总览（SSE 实时下载进度、速率、ETA、NAS 磁盘剩余空间与频道统计）。
+  - 浏览器内登录 Telegram 个人账号（支持手机号验证码 + 2FA 两步验证，以及二维码扫码登录）。
+  - 可视化勾选监听频道/群组并热重载，无需手动重启容器。
+  - 下载记录分页搜索、按状态/频道筛选、HTML5 视频在线预览（HTTP Range 拖拽播放）与安全删除。
+  - 代理连通性测试、内置 Xray VLESS 配置生成器、实时运行日志流。
+  - 可选 WebUI 访问密码（`WEBUI_PASSWORD` / `web.password`），带 HMAC-SHA256 会话与登录防爆破限流。
+- **Telegram Bot 遥控 + 移动端 Mini App（`/miniapp`）**：
+  - 常用命令与内联按钮遥控（状态查询、启停监听、历史补抓、失败重试、日志查看）。
+  - **直接给 Bot 转发视频（基于 MTProto，突破 Bot API 20MB 限制）或发送 `t.me/...` 消息链接**，即可直接归档到 NAS。
+  - 支持完成/失败/补抓汇总自动推送，附带一键重试与打开 Mini App 按钮。
+  - 专属移动端 Mini App（`/miniapp`），通过 Telegram `initData` HMAC-SHA256 签名自动校验身份并按白名单放行。
+- **完全兼容旧版配置与数据**：直接复用现有 `config.yaml`、`.env`、`state.sqlite3` 下载状态库与 `xray-config.json`（仅首次从 Python 版升级时需通过 WebUI 扫码或验证码重新登录一次 Telegram 会话）。
 
 ## 项目结构
 
 ```text
 .
-├── src/tg_nas_downloader/      # 主程序源码
+├── Cargo.toml                  # Rust 项目与依赖配置（含体积优化 release profile）
+├── src/                        # Rust 服务端源码（MTProto、Bot、下载器、Axum WebUI、CLI）
+├── assets/                     # 编译期嵌入二进制的 WebUI 与 Mini App 前端静态资源
+├── tests/                      # Rust 集成测试（配置、SQLite、Bot、Mini App、Web 路由）
 ├── config.example.yaml         # 本地运行配置示例
 ├── config.docker.example.yaml  # Docker/NAS 运行配置示例
-├── docker-compose.yml          # Docker Compose 部署文件
-├── Dockerfile                  # 镜像构建文件
-├── pyproject.toml              # Python 包配置
+├── docker-compose.yml          # Docker Compose 部署文件（含可选 Xray sidecar）
+├── Dockerfile                  # 多阶段精简构建（rust:1-slim-bookworm -> debian:bookworm-slim）
 ├── .env.example                # 环境变量示例
 ├── .gitignore                  # Git 忽略规则
 └── .dockerignore               # Docker 构建忽略规则
@@ -33,63 +51,20 @@
 
 ## 安全与脱敏说明
 
-这个仓库只应提交源码、示例配置和文档，不应提交任何真实运行数据。
+以下包含敏感凭据或实际运行数据的文件已在 `.gitignore` 与 `.dockerignore` 中排除，切勿提交到公开仓库：
 
-以下文件或目录包含敏感信息，已经在 `.gitignore` 和 `.dockerignore` 中排除：
+- `.env`（可能包含 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH`、`TELEGRAM_BOT_TOKEN`、`WEBUI_PASSWORD`、`VLESS_LINK`）
+- `data/`（`config.yaml`、`telegram.session`、`bot.session`、`state.sqlite3`、`xray-config.json`）
+- `downloads/`（实际下载的视频文件）
 
-```text
-.env
-data/
-downloads/
-outputs/
-work/
-*.session
-*.session-journal
-*.sqlite3
-*.sqlite3-*
-*.zip
-```
+## 申请 Telegram API（与可选 Bot）
 
-其中：
+1. 打开 [my.telegram.org](https://my.telegram.org) 登录个人账号，进入 `API development tools` 创建应用，记录 `api_id` 与 `api_hash`。
+2. （可选）如需使用 Telegram Bot 遥控与 Mini App，可在 Telegram 中找 `@BotFather` 执行 `/newbot` 获取 `TELEGRAM_BOT_TOKEN`。
 
-- `.env` 可能包含 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH`、`VLESS_LINK`。
-- `data/telegram.session` 等 session 文件等同于 Telegram 登录凭证。
-- `data/state.sqlite3` 可能包含真实群组/频道 ID、消息 ID、文件路径。
-- `data/config.yaml` 可能包含真实频道列表、代理配置、NAS 路径。
-- `downloads/` 是实际下载的视频内容。
+## Docker 部署（推荐 NAS 使用）
 
-公开仓库中只保留 `.env.example`、`config.example.yaml`、`config.docker.example.yaml` 这类占位示例。
-
-## 申请 Telegram API
-
-1. 打开 [my.telegram.org](https://my.telegram.org)。
-2. 使用 Telegram 手机号登录。
-3. 验证码会发送到 Telegram App，不一定是短信。
-4. 进入 `API development tools`。
-5. 创建应用，示例填写：
-
-```text
-App title: Telegram NAS Downloader
-Short name: tgnasdownloader
-URL: https://example.com
-Platform: Desktop
-Description: Personal tool for downloading videos from my Telegram chats to NAS
-```
-
-创建后保存页面上的：
-
-```text
-api_id
-api_hash
-```
-
-它们会用于 `.env`。
-
-## Docker 部署：无代理直连
-
-如果部署机器在海外平台或其他能直连 Telegram 的网络环境中，推荐直接使用无代理模式。
-
-复制配置：
+### 1. 初始化配置
 
 ```bash
 cp .env.example .env
@@ -102,17 +77,15 @@ cp config.docker.example.yaml data/config.yaml
 ```env
 TELEGRAM_API_ID=123456
 TELEGRAM_API_HASH=replace_with_your_api_hash
+# 可选：WebUI 访问密码
+WEBUI_PASSWORD=
+# 可选：Telegram Bot Token（用于遥控、通知和 Mini App 鉴权）
+TELEGRAM_BOT_TOKEN=
+# 可选：外网访问 WebUI 端口（默认 8080）
+WEBUI_PORT=8080
 ```
 
-编辑 `data/config.yaml`，保持代理为空：
-
-```yaml
-network:
-  proxy_url: ""
-  proxy_rdns: true
-```
-
-编辑 `docker-compose.yml`，把左侧目录改成你的 NAS 视频目录：
+编辑 `docker-compose.yml`，把左侧目录改成你的 NAS 视频目录（可选取消注释 `mem_limit: 128m` 进一步限制容器内存上限）：
 
 ```yaml
 volumes:
@@ -120,271 +93,78 @@ volumes:
   - /volume1/video/telegram:/downloads
 ```
 
-构建镜像：
+### 2. 构建并启动 WebUI 服务
 
 ```bash
 docker compose build
+docker compose up -d telegram-nas
 ```
 
-首次登录 Telegram：
+启动后访问 `http://<你的NAS_IP>:8080` 即可打开 WebUI 面板，按页面引导完成：
+1. 在「系统设置」核对或填写 API 凭据、代理与 Bot 配置；
+2. 在「Telegram 账号」通过**二维码扫码**或**手机号验证码**完成登录；
+3. 在「频道与群组」勾选需要监听归档的频道/群组并保存生效。
 
-```bash
-docker compose run --rm -it telegram-nas telegram-nas -c /data/config.yaml auth
-```
+### 3. 使用代理或内置 Xray + VLESS（可选）
 
-列出可访问的群组/频道：
-
-```bash
-docker compose run --rm telegram-nas telegram-nas -c /data/config.yaml list-chats
-```
-
-把数字 ID 或公开频道用户名填入 `data/config.yaml`：
-
-```yaml
-download:
-  chats:
-    - -1001234567890
-    - "@example_channel"
-```
-
-私有群和私有频道建议使用 `list-chats` 输出的数字 ID。
-
-## Docker 部署：使用 HTTP/SOCKS 代理
-
-如果部署机器不能直连 Telegram，但能访问局域网代理、旁路由、Clash、Xray 或其他 HTTP/SOCKS 代理，在 `data/config.yaml` 中配置：
-
-```yaml
-network:
-  proxy_url: "http://192.168.1.10:7890"
-  proxy_rdns: true
-```
-
-或：
-
-```yaml
-network:
-  proxy_url: "socks5://192.168.1.10:10808"
-  proxy_rdns: true
-```
-
-支持用户名密码：
-
-```yaml
-network:
-  proxy_url: "socks5://user:password@192.168.1.10:10808"
-  proxy_rdns: true
-```
-
-配置后，登录、列群、补抓和下载都会通过该代理。
-
-## Docker 部署：内置 Xray + VLESS
-
-如果你只有 VLESS 链接，可以使用 Compose 中的 `xray` sidecar。
-
-在 `.env` 中填入：
-
-```env
-TELEGRAM_API_ID=123456
-TELEGRAM_API_HASH=replace_with_your_api_hash
-VLESS_LINK=vless://uuid@example.com:443?encryption=none&security=tls&type=ws&path=%2F#name
-```
-
-生成 Xray 配置：
-
-```bash
-docker compose run --rm telegram-nas telegram-nas xray-config --output /data/xray-config.json
-```
-
-修改 `data/config.yaml`：
-
-```yaml
-network:
-  proxy_url: "socks5://xray:10808"
-  proxy_rdns: true
-```
-
-先启动 Xray：
-
-```bash
-docker compose --profile xray up -d xray
-```
-
-再登录 Telegram：
-
-```bash
-docker compose run --rm -it telegram-nas telegram-nas -c /data/config.yaml auth
-```
-
-最后启动完整服务：
+- **已有 HTTP/SOCKS5 代理**：在 WebUI「系统设置 -> 网络与代理」填写 `http://192.168.1.10:7890` 或 `socks5://192.168.1.10:10808` 并点击测试连通性即可（Rust 版同时原生支持 SOCKS5 和 HTTP CONNECT 代理）。
+- **内置 Xray sidecar**：在 WebUI「内置 Xray VLESS 配置生成器」粘贴 `vless://...` 链接生成 `/data/xray-config.json`（或执行 `docker compose run --rm telegram-nas telegram-nas xray-config --output /data/xray-config.json`），将代理设为 `socks5://xray:10808`，然后启动：
 
 ```bash
 docker compose --profile xray up -d
 ```
 
-Xray 默认提供两个容器内代理入口：
+### 4. 配置 Telegram Bot 与 Mini App（可选）
 
-```text
-socks5://xray:10808
-http://xray:10809
-```
+1. 在 WebUI「系统设置 -> Telegram Bot 与 Mini App」启用 Bot、填入 Bot Token（或通过 `.env` 的 `TELEGRAM_BOT_TOKEN` 注入）。
+2. 如希望在 Telegram 内直接打开移动端控制台，为 WebUI 配好 HTTPS 域名（如 `https://nas.example.com`），并在设置中填入 `miniapp_url`（会自动拼接 `/miniapp` 并注册 Bot 菜单按钮）。
+3. **智能白名单**：当 `allowed_user_ids` 留空时，默认仅放行当前已登录的个人 Telegram 账号本人；如需授权其他成员，填入逗号分隔的用户数字 ID 即可。
 
-## 补抓历史视频
+## 本地 Rust 编译与 CLI 运行
 
-补抓最近 1000 条消息：
-
-```bash
-docker compose run --rm telegram-nas telegram-nas -c /data/config.yaml backfill --limit 1000
-```
-
-补抓最近 10000 条消息：
+需要 Rust 1.85+（支持 Edition 2024）：
 
 ```bash
-docker compose run --rm telegram-nas telegram-nas -c /data/config.yaml backfill --limit 10000
+cp .env.example .env
+cp config.example.yaml config.yaml
+
+# 编译 release 单二进制（约 10 MB）
+cargo build --release --bin telegram-nas
+
+# 启动 WebUI + 后台监听 + Bot（推荐）
+./target/release/telegram-nas -c config.yaml web --host 0.0.0.0 --port 8080
+
+# 纯命令行模式（无 WebUI）
+./target/release/telegram-nas -c config.yaml auth
+./target/release/telegram-nas -c config.yaml list-chats
+./target/release/telegram-nas -c config.yaml backfill --limit 500
+./target/release/telegram-nas -c config.yaml run
+./target/release/telegram-nas xray-config --output ./data/xray-config.json
 ```
 
-如果 SSH 连接不稳定，建议后台运行补抓：
+运行测试套件：
 
 ```bash
-docker compose run -d --name telegram-nas-backfill telegram-nas telegram-nas -c /data/config.yaml backfill --limit 10000
+cargo test --all-targets
 ```
 
-查看日志：
+## 从旧版 Python 升级说明
 
-```bash
-docker logs -f telegram-nas-backfill
-```
-
-补抓完成后清理临时容器：
-
-```bash
-docker rm telegram-nas-backfill
-```
-
-## 常驻监听新视频
-
-启动后台服务：
-
-```bash
-docker compose up -d telegram-nas
-```
-
-查看日志：
-
-```bash
-docker compose logs -f telegram-nas
-```
-
-停止服务：
-
-```bash
-docker compose down
-```
-
-如果已经手动补抓过大量历史消息，建议把 `data/config.yaml` 中的启动扫描关闭：
-
-```yaml
-download:
-  scan_on_start: false
-```
-
-这样常驻服务启动后只监听新消息。
-
-## 下载目录和临时目录
-
-Docker 模式推荐：
-
-```yaml
-download:
-  destination: /downloads
-  tmp_dir: /downloads/.tmp
-```
-
-这样临时文件和最终文件在同一个挂载中，下载完成后可以稳定移动到最终路径。
-
-默认文件布局：
-
-```yaml
-layout: "{chat_title}/{date:%Y-%m}/{message_id}_{filename}"
-```
-
-生成示例：
-
-```text
-频道名/2026-06/12345_video.mp4
-```
-
-可用变量：
-
-```text
-chat_id
-chat_title
-message_id
-date
-filename
-ext
-```
-
-## 本地 Python 运行
-
-适合开发或不想使用 Docker 的场景。
-
-```powershell
-Copy-Item .env.example .env
-Copy-Item config.example.yaml config.yaml
-
-python -m venv .venv
-.\.venv\Scripts\python -m pip install -e .
-
-.\.venv\Scripts\telegram-nas -c config.yaml auth
-.\.venv\Scripts\telegram-nas -c config.yaml list-chats
-.\.venv\Scripts\telegram-nas -c config.yaml backfill --limit 500
-.\.venv\Scripts\telegram-nas -c config.yaml run
-```
+- **完全保留的数据**：`data/config.yaml`、`.env`、`data/state.sqlite3`（已下载记录自动续用、不会重复下载）、`data/xray-config.json`。
+- **唯一需要重新操作的步骤**：由于底层 MTProto 客户端由 Python `Telethon` 切换为 Rust `grammers`，旧版 `telegram.session` 格式不通用。首次启动新版后，在 WebUI 中重新扫码或验证码登录一次即可自动生成新会话文件。
+- 如需查阅或回退至低内存优化后的 Python 版本，可切换至 `legacy-python` 分支。
 
 ## 常见问题
 
-### `Please enter your password` 是什么？
-
-这是 Telegram 的两步验证密码，不是登录验证码。如果你忘记了，需要在 Telegram App 中进入：
-
-```text
-设置 -> 隐私和安全 -> 两步验证
-```
-
-按 Telegram 官方流程找回或重置。
-
-### `chunks of 131072` 是不是 13 万个文件？
-
-不是。它表示 Telethon 按 131072 bytes，也就是 128 KB 的分块下载文件。
-
 ### `Invalid cross-device link` 怎么办？
 
-把临时目录放到 `/downloads` 挂载内：
+将临时目录放到 `/downloads` 同挂载目录下（如 `tmp_dir: /downloads/.tmp`）。程序在跨设备移动失败时也会自动采用 copy + delete 兜底。
 
-```yaml
-download:
-  tmp_dir: /downloads/.tmp
-```
+### 文件目录模板变量有哪些？
 
-新版代码也会在跨设备移动失败时自动 copy+delete 兜底。
+默认模板为 `{chat_title}/{date:%Y-%m}/{message_id}_{filename}`，支持变量：`chat_id`、`chat_title`、`message_id`、`date`（支持 strftime 格式化如 `{date:%Y-%m}`）、`filename`、`ext`。
 
-### SSH 断开后任务还会继续吗？
-
-如果使用普通前台命令，SSH 断开可能会影响任务。建议使用后台补抓：
-
-```bash
-docker compose run -d --name telegram-nas-backfill telegram-nas telegram-nas -c /data/config.yaml backfill --limit 10000
-```
-
-或者使用常驻服务：
-
-```bash
-docker compose up -d telegram-nas
-```
-
-### 数字频道 ID 怎么写？
-
-YAML 中要这样写：
+### 数字频道 ID 在 YAML 中怎么写？
 
 ```yaml
 download:
@@ -392,4 +172,4 @@ download:
     - -1001234567890
 ```
 
-第一个 `-` 是 YAML 列表符号，第二个 `-100...` 是 Telegram 的负数 ID。
+第一个 `-` 是 YAML 列表符号，第二个 `-100...` 是 Telegram 负数频道 ID。

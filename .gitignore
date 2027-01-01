@@ -1,6 +1,4 @@
-__pycache__/
-*.py[cod]
-.venv/
+/target
 .env
 data/
 downloads/
@@ -8,6 +6,9 @@ outputs/
 work/
 *.session
 *.session-journal
+*.session-shm
+*.session-wal
 *.sqlite3
 *.sqlite3-*
 *.zip
+*.tar.gz

@@ -1,0 +1,54 @@
+[package]
+name = "telegram-nas-downloader"
+version = "0.2.0"
+edition = "2024"
+description = "Lightweight Rust daemon with WebUI, Telegram Bot and Mini App to download Telegram videos to a NAS."
+readme = "README.md"
+repository = "https://github.com/Gavin-LHX/telegram-nas-downloader"
+
+[[bin]]
+name = "telegram-nas"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+grammers-client = { version = "0.12.0", features = ["proxy", "html", "fs"] }
+grammers-mtsender = { version = "0.12.0", features = ["proxy"] }
+grammers-session = { version = "0.12.0", default-features = false }
+grammers-tl-types = "0.12.0"
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+mime_guess = "2"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+rand = "0.8"
+regex = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+http-body-util = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

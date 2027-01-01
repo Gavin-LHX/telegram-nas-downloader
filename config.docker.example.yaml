@@ -32,3 +32,24 @@ state:
 
 logging:
   level: INFO
+
+web:
+  host: 0.0.0.0
+  port: 8080
+  # Optional. Leave empty for passwordless LAN access, or set WEBUI_PASSWORD in .env.
+  password: ""
+  auto_start_listener: true
+  xray_config_path: /data/xray-config.json
+
+bot:
+  # Optional Telegram Bot & Mini App integration (or configure TELEGRAM_BOT_TOKEN in .env).
+  enabled: false
+  token: ""
+  session: /data/bot.session
+  # Leave empty to automatically allow only the currently logged-in personal Telegram account (me.id).
+  allowed_user_ids: []
+  miniapp_url: ""
+  notify_on_complete: true
+  notify_on_failure: true
+  notify_on_backfill: true
+  allow_direct_downloads: true
