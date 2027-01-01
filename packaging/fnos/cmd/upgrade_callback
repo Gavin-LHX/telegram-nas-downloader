@@ -1,2 +1,8 @@
 #!/bin/bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "${script_dir}/config_callback" ]; then
+    "${script_dir}/config_callback"
+fi
 exit 0

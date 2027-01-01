@@ -6,7 +6,24 @@
         "type": "tips",
         "name": "intro_notice",
         "label": "开箱即用说明",
-        "helpText": "WebUI 默认监听 18080 端口，默认归档目录为共享文件夹 telegram_nas/downloads。安装完成后直接点击桌面图标进入 WebUI，即可完成 Telegram API 填写、扫码登录、频道勾选以及 Bot / Mini App 配置。如需将视频保存到其他 NAS 文件夹，可在飞牛应用设置中授权对应目录并在 WebUI 内修改路径。"
+        "helpText": "请设置一个未被占用的 WebUI 端口（默认 18680）。默认归档目录为共享文件夹 telegram_nas/downloads；装好后点击桌面图标进入 WebUI 即可完成扫码登录、频道勾选及 Bot / Mini App 配置。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_port",
+        "label": "WebUI 监听端口",
+        "initValue": "18680",
+        "helpText": "请输入 1024-65535 之间未被占用的端口号，安装后也可在飞牛「应用设置」中随时修改。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入 WebUI 监听端口"
+          },
+          {
+            "pattern": "^[0-9]{4,5}$",
+            "message": "请输入 1024-65535 之间的纯数字端口号"
+          }
+        ]
       },
       {
         "type": "password",
@@ -20,7 +37,7 @@
         "field": "wizard_proxy_url",
         "label": "代理地址（可选）",
         "initValue": "",
-        "helpText": "如所在网络无法直连 Telegram，可填写 http://192.168.1.10:7890 或 socks5://192.168.1.10:10808；留空则直连，也可装好后在 WebUI 中再配置。"
+        "helpText": "如所在网络无法直连 Telegram，可填写 http://192.168.1.10:7890 或 socks5://127.0.0.1:10808；留空则直连，也可装好后在 WebUI 中再配置。"
       }
     ]
   }

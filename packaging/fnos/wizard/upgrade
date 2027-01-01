@@ -1,0 +1,30 @@
+[
+  {
+    "stepTitle": "Telegram NAS Downloader 升级配置",
+    "items": [
+      {
+        "type": "tips",
+        "name": "upgrade_notice",
+        "label": "升级说明",
+        "helpText": "升级会完整保留原有配置、已下载记录与 Telegram 登录状态。请确认或修改一个未被占用的 WebUI 监听端口。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_port",
+        "label": "WebUI 监听端口",
+        "initValue": "18680",
+        "helpText": "请输入 1024-65535 之间未被占用的端口号。",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入 WebUI 监听端口"
+          },
+          {
+            "pattern": "^[0-9]{4,5}$",
+            "message": "请输入 1024-65535 之间的纯数字端口号"
+          }
+        ]
+      }
+    ]
+  }
+]

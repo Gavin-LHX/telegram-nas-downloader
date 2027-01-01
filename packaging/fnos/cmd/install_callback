@@ -4,9 +4,24 @@ set -euo pipefail
 ETC_DIR="${TRIM_PKGETC:?Missing TRIM_PKGETC}"
 VAR_DIR="${TRIM_PKGVAR:?Missing TRIM_PKGVAR}"
 CONFIG_FILE="${ETC_DIR}/config.yaml"
-SERVICE_PORT="${TRIM_SERVICE_PORT:-18080}"
+PORT_FILE="${ETC_DIR}/port.env"
 
 mkdir -p "${ETC_DIR}" "${VAR_DIR}"
+
+fail_user() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" >> "${TRIM_TEMP_LOGFILE}"
+    fi
+    exit 1
+}
+
+SERVICE_PORT="${wizard_port:-${TRIM_SERVICE_PORT:-18680}}"
+if ! [[ "${SERVICE_PORT}" =~ ^[0-9]+$ ]] || [ "${SERVICE_PORT}" -lt 1024 ] || [ "${SERVICE_PORT}" -gt 65535 ]; then
+    fail_user "无效的端口号：${SERVICE_PORT}，请填写 1024-65535 之间的整数。"
+fi
+
+printf 'SERVICE_PORT=%s\n' "${SERVICE_PORT}" > "${PORT_FILE}"
+chmod 600 "${PORT_FILE}"
 
 DOWNLOAD_DIR=""
 if [ -n "${TRIM_DATA_SHARE_PATHS:-}" ]; then

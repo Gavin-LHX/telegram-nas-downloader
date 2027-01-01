@@ -19,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without the leading v, for example 0.2.0"
+        description: "Release version without the leading v, for example 0.2.1"
         required: true
-        default: "0.2.0"
+        default: "0.2.1"
       prerelease:
         description: "Mark this release as a prerelease"
         required: true
@@ -143,8 +143,9 @@ jobs:
             ## 飞牛 fnOS 安装方式
 
             1. 下载下方 `telegram-nas-fnos-x86_64-v${{ env.VERSION }}.fpk`。
-            2. 打开飞牛 fnOS **应用中心** -> 右上角 **手动安装** -> 选择 `.fpk` 文件完成安装（未签名调试包提示“未经验证应用”点继续即可）。
-            3. 安装完成后点击桌面 **Telegram NAS** 图标（默认端口 `18080`）进入 WebUI 完成扫码登录与频道选择；下载文件默认保存在共享目录 `telegram_nas/downloads`。
+            2. 打开飞牛 fnOS **应用中心** -> 右上角 **手动安装** -> 选择 `.fpk` 文件（支持直接覆盖升级旧版本；未签名包提示“未经验证应用”点继续即可）。
+            3. 在安装/升级向导中**手动填写一个未被占用的 WebUI 端口**（默认 `18680`，范围 `1024-65535`，装好后也随时可在「应用设置」中修改）。
+            4. 安装完成后点击桌面 **Telegram NAS** 图标进入 WebUI 完成扫码登录与频道选择；下载文件默认保存在共享目录 `telegram_nas/downloads`。
 
             ## Docker image
 

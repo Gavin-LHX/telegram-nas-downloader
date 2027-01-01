@@ -3,6 +3,14 @@ set -euo pipefail
 
 ETC_DIR="${TRIM_PKGETC:?Missing TRIM_PKGETC}"
 CONFIG_FILE="${ETC_DIR}/config.yaml"
+PORT_FILE="${ETC_DIR}/port.env"
+
+fail_user() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" >> "${TRIM_TEMP_LOGFILE}"
+    fi
+    exit 1
+}
 
 if [ ! -f "${CONFIG_FILE}" ]; then
     script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -21,10 +29,10 @@ yaml_quote() {
 update_yaml_key() {
     local section="$1"
     local key="$2"
-    local val_quoted="$3"
+    local val_raw="$3"
     local tmp_file="${CONFIG_FILE}.tmp.$$"
 
-    awk -v sec="${section}:" -v k="${key}" -v v="${val_quoted}" '
+    awk -v sec="${section}:" -v k="${key}" -v v="${val_raw}" '
         BEGIN { in_sec = 0; replaced = 0 }
         /^[^[:space:]#]/ {
             if (in_sec && !replaced) {
@@ -55,6 +63,15 @@ update_yaml_key() {
     chmod 600 "${tmp_file}"
     mv -f "${tmp_file}" "${CONFIG_FILE}"
 }
+
+if [ -n "${wizard_port:-}" ]; then
+    if ! [[ "${wizard_port}" =~ ^[0-9]+$ ]] || [ "${wizard_port}" -lt 1024 ] || [ "${wizard_port}" -gt 65535 ]; then
+        fail_user "无效的端口号：${wizard_port}，请填写 1024-65535 之间的整数。"
+    fi
+    printf 'SERVICE_PORT=%s\n' "${wizard_port}" > "${PORT_FILE}"
+    chmod 600 "${PORT_FILE}"
+    update_yaml_key "web" "port" "${wizard_port}"
+fi
 
 if [ "${wizard_clear_password:-false}" = "true" ]; then
     update_yaml_key "web" "password" "''"

@@ -70,8 +70,8 @@
 
 1. 前往 [GitHub Releases](https://github.com/Gavin-LHX/telegram-nas-downloader/releases) 下载最新 `telegram-nas-fnos-x86_64-v*.fpk`。
 2. 登录飞牛 fnOS 桌面 -> 打开 **应用中心** -> 点击 **手动安装** -> 上传 `.fpk` 文件（社区未签名包会提示“未经验证应用”，确认继续即可）。
-3. 按安装向导可选填写 WebUI 访问密码和代理地址（全部可留空，稍后在 WebUI 中配置）。
-4. 安装完成后，点击桌面的 **Telegram NAS** 图标（默认监听 `18080` 端口）进入 WebUI 完成 Telegram 扫码登录、勾选监听频道与 Bot/Mini App 配置。
+3. 在安装向导中**手动填写 WebUI 监听端口**（默认 `18680`，支持 `1024-65535` 任意未占用端口），访问密码与代理地址均为可选（可留空，稍后在 WebUI 或飞牛「应用设置」中随时修改）。
+4. 安装完成后，点击桌面的 **Telegram NAS** 图标进入 WebUI 完成 Telegram 扫码登录、勾选监听频道与 Bot/Mini App 配置。
 5. 视频默认归档至共享目录 `telegram_nas/downloads`（可在飞牛文件管理中直接查看）；如需保存到其他 NAS 文件夹，可在「应用中心 -> Telegram NAS -> 应用设置」授权对应目录后在 WebUI 中修改保存路径。
 
 如需自行本地构建 `.fpk`：
