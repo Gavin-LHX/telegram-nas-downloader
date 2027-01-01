@@ -1,0 +1,87 @@
+#!/bin/bash
+set -euo pipefail
+
+ETC_DIR="${TRIM_PKGETC:?Missing TRIM_PKGETC}"
+VAR_DIR="${TRIM_PKGVAR:?Missing TRIM_PKGVAR}"
+CONFIG_FILE="${ETC_DIR}/config.yaml"
+SERVICE_PORT="${TRIM_SERVICE_PORT:-18080}"
+
+mkdir -p "${ETC_DIR}" "${VAR_DIR}"
+
+DOWNLOAD_DIR=""
+if [ -n "${TRIM_DATA_SHARE_PATHS:-}" ]; then
+    DOWNLOAD_DIR="${TRIM_DATA_SHARE_PATHS%%:*}"
+fi
+if [ -z "${DOWNLOAD_DIR}" ]; then
+    DOWNLOAD_DIR="${VAR_DIR}/downloads"
+fi
+mkdir -p "${DOWNLOAD_DIR}" "${DOWNLOAD_DIR}/.tmp" 2>/dev/null || true
+
+yaml_quote() {
+    local escaped
+    escaped="$(printf '%s' "$1" | sed "s/'/''/g")"
+    printf "'%s'" "${escaped}"
+}
+
+if [ ! -f "${CONFIG_FILE}" ]; then
+    PROXY_VAL="${wizard_proxy_url:-}"
+    PASS_VAL="${wizard_webui_password:-}"
+
+    cat > "${CONFIG_FILE}" <<EOF
+telegram:
+  api_id: 0
+  api_hash: ""
+  session: $(yaml_quote "${VAR_DIR}/telegram.session")
+
+download:
+  chats: []
+  destination: $(yaml_quote "${DOWNLOAD_DIR}")
+  tmp_dir: $(yaml_quote "${DOWNLOAD_DIR}/.tmp")
+  workers: 2
+  scan_on_start: true
+  backfill_limit: 50
+  dedupe: true
+  min_size_mb: 0
+  max_size_mb: 0
+  layout: "{chat_title}/{date:%Y-%m}/{message_id}_{filename}"
+  video_extensions:
+    - ".mp4"
+    - ".mkv"
+    - ".mov"
+    - ".webm"
+    - ".avi"
+    - ".m4v"
+    - ".ts"
+
+state:
+  db: $(yaml_quote "${VAR_DIR}/state.sqlite3")
+
+logging:
+  level: "INFO"
+
+network:
+  proxy_url: $(yaml_quote "${PROXY_VAL}")
+  proxy_rdns: true
+
+web:
+  host: "0.0.0.0"
+  port: ${SERVICE_PORT}
+  password: $(yaml_quote "${PASS_VAL}")
+  auto_start_listener: true
+  xray_config_path: $(yaml_quote "${VAR_DIR}/xray-config.json")
+
+bot:
+  enabled: false
+  token: ""
+  session: $(yaml_quote "${VAR_DIR}/bot.session")
+  allowed_user_ids: []
+  miniapp_url: ""
+  notify_on_complete: true
+  notify_on_failure: true
+  notify_on_backfill: true
+  allow_direct_downloads: true
+EOF
+    chmod 600 "${CONFIG_FILE}"
+fi
+
+exit 0

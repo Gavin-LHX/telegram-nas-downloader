@@ -1,0 +1,7 @@
+{
+  "defaults": {
+    "run-as": "package"
+  },
+  "username": "telegram_nas",
+  "groupname": "telegram_nas"
+}

@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "Telegram NAS Downloader 初始配置",
+    "items": [
+      {
+        "type": "tips",
+        "name": "intro_notice",
+        "label": "开箱即用说明",
+        "helpText": "WebUI 默认监听 18080 端口，默认归档目录为共享文件夹 telegram_nas/downloads。安装完成后直接点击桌面图标进入 WebUI，即可完成 Telegram API 填写、扫码登录、频道勾选以及 Bot / Mini App 配置。如需将视频保存到其他 NAS 文件夹，可在飞牛应用设置中授权对应目录并在 WebUI 内修改路径。"
+      },
+      {
+        "type": "password",
+        "field": "wizard_webui_password",
+        "label": "WebUI 访问密码（可选）",
+        "initValue": "",
+        "helpText": "留空则局域网内免密进入；推荐在开启外网访问时设置强密码，后续随时可在 WebUI 系统设置中修改。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_proxy_url",
+        "label": "代理地址（可选）",
+        "initValue": "",
+        "helpText": "如所在网络无法直连 Telegram，可填写 http://192.168.1.10:7890 或 socks5://192.168.1.10:10808；留空则直连，也可装好后在 WebUI 中再配置。"
+      }
+    ]
+  }
+]

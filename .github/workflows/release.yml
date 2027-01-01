@@ -10,6 +10,8 @@ on:
       - "Cargo.lock"
       - "src/**"
       - "assets/**"
+      - "packaging/**"
+      - "scripts/**"
       - "Dockerfile"
       - "README.md"
       - "config*.yaml"
@@ -55,8 +57,15 @@ jobs:
           echo "PRERELEASE=$PRERELEASE" >> "$GITHUB_ENV"
           echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
+      - name: Install musl-tools for static Linux binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -64,12 +73,25 @@ jobs:
       - name: Run tests
         run: cargo test --all-targets
 
-      - name: Build release binary
+      - name: Build static Linux x86_64 release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --bin telegram-nas
+          cargo build --release --target x86_64-unknown-linux-musl --bin telegram-nas
           mkdir -p dist
-          tar -C target/release -czf "dist/telegram-nas-linux-x86_64-${VERSION}.tar.gz" telegram-nas
+          tar -C target/x86_64-unknown-linux-musl/release -czf "dist/telegram-nas-linux-x86_64-${VERSION}.tar.gz" telegram-nas
           git archive --format=zip --output "dist/telegram-nas-downloader-source-${VERSION}.zip" HEAD
+
+      - name: Build fnOS FPK package
+        shell: bash
+        env:
+          FNPACK_VERSION: "1.3.4"
+        run: |
+          curl -fSL -o /tmp/fnpack "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64"
+          chmod +x /tmp/fnpack
+          FNPACK_BIN=/tmp/fnpack FNOS_VERSION="${VERSION}" FNOS_PLATFORM=x86 \
+            ./scripts/build-fpk.sh target/x86_64-unknown-linux-musl/release/telegram-nas dist
+          ls -lh dist/
 
       - name: Create tag if needed
         shell: bash
@@ -113,9 +135,16 @@ jobs:
           body: |
             ## Release contents
 
-            - Single static-assets Rust binary (`telegram-nas-linux-x86_64-${{ env.VERSION }}.tar.gz`)
-            - Sanitized source archive
-            - Slim Debian Docker image published to GitHub Container Registry
+            - **飞牛 fnOS 原生安装包**：`telegram-nas-fnos-x86_64-v${{ env.VERSION }}.fpk`（静态链接 Rust 单二进制，零 glibc 依赖，空闲内存仅约 10 MB，可在飞牛应用中心手动安装）
+            - **Linux 静态单二进制**：`telegram-nas-linux-x86_64-${{ env.VERSION }}.tar.gz`
+            - **脱敏源码归档**：`telegram-nas-downloader-source-${{ env.VERSION }}.zip`
+            - **精简 Docker 镜像**：已推送至 GitHub Container Registry
+
+            ## 飞牛 fnOS 安装方式
+
+            1. 下载下方 `telegram-nas-fnos-x86_64-v${{ env.VERSION }}.fpk`。
+            2. 打开飞牛 fnOS **应用中心** -> 右上角 **手动安装** -> 选择 `.fpk` 文件完成安装（未签名调试包提示“未经验证应用”点继续即可）。
+            3. 安装完成后点击桌面 **Telegram NAS** 图标（默认端口 `18080`）进入 WebUI 完成扫码登录与频道选择；下载文件默认保存在共享目录 `telegram_nas/downloads`。
 
             ## Docker image
 

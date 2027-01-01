@@ -1,4 +1,7 @@
 target/
+dist/
+packaging/
+scripts/
 .git/
 tests/
 docs/

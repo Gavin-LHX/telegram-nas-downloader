@@ -1,0 +1,17 @@
+appname=telegram_nas
+version=__VERSION__
+display_name=Telegram NAS
+desc=轻量 Rust 驱动的 Telegram 视频自动归档工具，内置 WebUI 控制台、Telegram Bot 遥控与移动端 Mini App。空闲内存仅约 10 MB，支持扫码登录、可视化频道管理、历史补抓、在线视频预览与 Xray VLESS 配置生成。
+platform=x86
+source=thirdparty
+maintainer=Gavin-LHX
+maintainer_url=https://github.com/Gavin-LHX/telegram-nas-downloader
+distributor=Gavin-LHX
+distributor_url=https://github.com/Gavin-LHX/telegram-nas-downloader
+desktop_uidir=ui
+desktop_applaunchname=telegram_nas.main
+service_port=18080
+checkport=true
+ctl_stop=true
+disable_authorization_path=false
+changelog=v__VERSION__: 纯 Rust 单二进制重写，内置 WebUI、Telegram Bot 与 Mini App，空闲内存降至约 10 MB，适配低内存 NAS。

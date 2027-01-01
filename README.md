@@ -39,6 +39,8 @@
 ├── Cargo.toml                  # Rust 项目与依赖配置（含体积优化 release profile）
 ├── src/                        # Rust 服务端源码（MTProto、Bot、下载器、Axum WebUI、CLI）
 ├── assets/                     # 编译期嵌入二进制的 WebUI 与 Mini App 前端静态资源
+├── packaging/fnos/             # 飞牛 fnOS 原生 .fpk 应用包源码与图标
+├── scripts/build-fpk.sh        # fnpack 一键打包 .fpk 脚本
 ├── tests/                      # Rust 集成测试（配置、SQLite、Bot、Mini App、Web 路由）
 ├── config.example.yaml         # 本地运行配置示例
 ├── config.docker.example.yaml  # Docker/NAS 运行配置示例
@@ -62,7 +64,30 @@
 1. 打开 [my.telegram.org](https://my.telegram.org) 登录个人账号，进入 `API development tools` 创建应用，记录 `api_id` 与 `api_hash`。
 2. （可选）如需使用 Telegram Bot 遥控与 Mini App，可在 Telegram 中找 `@BotFather` 执行 `/newbot` 获取 `TELEGRAM_BOT_TOKEN`。
 
-## Docker 部署（推荐 NAS 使用）
+## 飞牛 fnOS 原生 `.fpk` 一键安装（最省内存推荐）
+
+相比 Docker 容器，原生 `.fpk` 直接在飞牛 fnOS 上以低权限专用用户 `telegram_nas` 运行静态链接的 Rust 单二进制（零 glibc 依赖，空闲内存仅约 **10 MB**）：
+
+1. 前往 [GitHub Releases](https://github.com/Gavin-LHX/telegram-nas-downloader/releases) 下载最新 `telegram-nas-fnos-x86_64-v*.fpk`。
+2. 登录飞牛 fnOS 桌面 -> 打开 **应用中心** -> 点击 **手动安装** -> 上传 `.fpk` 文件（社区未签名包会提示“未经验证应用”，确认继续即可）。
+3. 按安装向导可选填写 WebUI 访问密码和代理地址（全部可留空，稍后在 WebUI 中配置）。
+4. 安装完成后，点击桌面的 **Telegram NAS** 图标（默认监听 `18080` 端口）进入 WebUI 完成 Telegram 扫码登录、勾选监听频道与 Bot/Mini App 配置。
+5. 视频默认归档至共享目录 `telegram_nas/downloads`（可在飞牛文件管理中直接查看）；如需保存到其他 NAS 文件夹，可在「应用中心 -> Telegram NAS -> 应用设置」授权对应目录后在 WebUI 中修改保存路径。
+
+如需自行本地构建 `.fpk`：
+
+```bash
+# 安装 musl-tools 并编译静态二进制
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl --bin telegram-nas
+
+# 下载 fnpack 并打包 .fpk（产物位于 dist/）
+curl -fSL -o /tmp/fnpack https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64
+chmod +x /tmp/fnpack
+FNPACK_BIN=/tmp/fnpack ./scripts/build-fpk.sh
+```
+
+## Docker 部署（通用 NAS 使用）
 
 ### 1. 初始化配置
 

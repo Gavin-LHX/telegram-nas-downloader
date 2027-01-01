@@ -1,0 +1,42 @@
+[
+  {
+    "stepTitle": "Telegram NAS Downloader 应用设置",
+    "items": [
+      {
+        "type": "tips",
+        "name": "config_notice",
+        "label": "配置说明",
+        "helpText": "以下参数留空将保留现有配置不变；完整参数（Telegram API、监听频道、下载规则、Telegram Bot 与 Mini App、Xray 配置）请打开 WebUI（端口 18080）进行可视化管理。"
+      },
+      {
+        "type": "password",
+        "field": "wizard_webui_password",
+        "label": "更新 WebUI 访问密码（留空保持不变）",
+        "initValue": ""
+      },
+      {
+        "type": "select",
+        "field": "wizard_clear_password",
+        "label": "是否清除现有 WebUI 密码",
+        "initValue": "false",
+        "options": [
+          {
+            "label": "否（保留当前或上方新填密码）",
+            "value": "false"
+          },
+          {
+            "label": "是（清除密码，恢复局域网免密访问）",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_proxy_url",
+        "label": "更新代理地址（留空保持不变）",
+        "initValue": "",
+        "helpText": "示例：http://192.168.1.10:7890 或 socks5://127.0.0.1:10808"
+      }
+    ]
+  }
+]
