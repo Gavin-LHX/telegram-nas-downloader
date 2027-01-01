@@ -13,4 +13,4 @@ desktop_applaunchname=telegram_nas.main
 checkport=false
 ctl_stop=true
 disable_authorization_path=false
-changelog=v__VERSION__: 支持在安装向导、升级向导与飞牛应用设置中手动自定义 WebUI 端口，避免默认端口冲突。
+changelog=v__VERSION__: 自动刷新过期 Telegram FILE_REFERENCE 令牌并支持分块断点续传，同时增强弱网抖动与 FloodWait 自动恢复。

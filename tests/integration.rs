@@ -20,6 +20,7 @@ use telegram_nas_downloader::bot::{
 };
 use telegram_nas_downloader::config::{load_config, render_layout, validate_layout};
 use telegram_nas_downloader::db::StateStore;
+use telegram_nas_downloader::downloader::{is_file_reference_error, is_transient_download_error};
 use telegram_nas_downloader::events::{EventHub, LogRingBuffer};
 use telegram_nas_downloader::service::DownloaderService;
 use telegram_nas_downloader::web::build_router;
@@ -586,4 +587,52 @@ bot:
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn test_download_error_classifiers_for_file_reference_and_transient() {
+    use grammers_mtsender::{InvocationError, RpcError};
+
+    let expired = InvocationError::Rpc(RpcError {
+        code: 400,
+        name: "FILE_REFERENCE_EXPIRED".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert!(is_file_reference_error(&expired));
+    assert!(!is_transient_download_error(&expired));
+
+    let indexed = InvocationError::Rpc(RpcError {
+        code: 400,
+        name: "FILE_REFERENCE_0_EXPIRED".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert!(is_file_reference_error(&indexed));
+
+    let upgrade = InvocationError::Rpc(RpcError {
+        code: 400,
+        name: "FILEREF_UPGRADE_NEEDED".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert!(is_file_reference_error(&upgrade));
+
+    let unrelated = InvocationError::Rpc(RpcError {
+        code: 400,
+        name: "CHAT_ID_INVALID".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert!(!is_file_reference_error(&unrelated));
+    assert!(!is_transient_download_error(&unrelated));
+
+    let timeout = InvocationError::Rpc(RpcError {
+        code: 500,
+        name: "TIMEOUT".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert!(!is_file_reference_error(&timeout));
+    assert!(is_transient_download_error(&timeout));
 }

@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -8,15 +9,73 @@ use grammers_client::Client;
 use grammers_client::media::Media;
 use grammers_client::message::Message;
 use grammers_mtsender::InvocationError;
+use grammers_session::types::PeerRef;
 use grammers_tl_types as tl;
 use serde::Serialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::config::{AppConfig, normalize_path, render_layout};
 use crate::db::StateStore;
+
+const DOWNLOAD_CHUNK_SIZE: i32 = 512 * 1024;
+const MAX_FILE_REF_REFRESHES: usize = 6;
+const MAX_TRANSIENT_RETRIES: usize = 4;
+const MAX_FLOOD_RETRIES: usize = 3;
+
+pub fn is_file_reference_error(err: &InvocationError) -> bool {
+    match err {
+        InvocationError::Rpc(rpc) => {
+            rpc.name.starts_with("FILE_REFERENCE_") || rpc.name == "FILEREF_UPGRADE_NEEDED"
+        }
+        _ => false,
+    }
+}
+
+pub fn is_transient_download_error(err: &InvocationError) -> bool {
+    match err {
+        InvocationError::Io(_) | InvocationError::Dropped(_) => true,
+        InvocationError::Rpc(rpc) => {
+            rpc.code >= 500
+                || matches!(
+                    rpc.name.as_str(),
+                    "TIMEOUT"
+                        | "RPC_CALL_FAIL"
+                        | "WORKER_BUSY_TOO_LONG_RETRY"
+                        | "FILE_PARTS_INVALID"
+                )
+        }
+        _ => false,
+    }
+}
+
+async fn refresh_message_media(
+    client: &Client,
+    message: &Message,
+    peer_ref_hint: Option<PeerRef>,
+) -> Result<Media, String> {
+    let peer_ref = match peer_ref_hint {
+        Some(p) => p,
+        None => match message.peer_ref().await {
+            Ok(Some(p)) => p,
+            Ok(None) => message.peer_id().to_ambient_ref(),
+            Err(_) => message.peer_id().to_ambient_ref(),
+        },
+    };
+    let fresh = client
+        .get_messages_by_id(peer_ref, &[message.id()])
+        .await
+        .map_err(|e| format!("get_messages_by_id failed: {e}"))?
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| "Original message no longer available on Telegram".to_string())?;
+    fresh
+        .media()
+        .ok_or_else(|| "Refreshed message no longer contains media".to_string())
+}
 
 const RESERVED_WINDOWS_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -204,6 +263,7 @@ pub async fn download_message(
     active: &ActiveMap,
     sink: Option<&DownloadEventSink>,
     message: &Message,
+    peer_ref_hint: Option<PeerRef>,
     force: bool,
     chat_title_override: Option<&str>,
     source: &str,
@@ -355,6 +415,8 @@ pub async fn download_message(
         store,
         active,
         sink,
+        message,
+        peer_ref_hint,
         &media,
         &info,
         &target_path,
@@ -371,6 +433,8 @@ async fn download_to_path(
     store: &StateStore,
     active: &ActiveMap,
     sink: Option<&DownloadEventSink>,
+    message: &Message,
+    peer_ref_hint: Option<PeerRef>,
     media: &Media,
     info: &MediaInfo,
     target_path: &Path,
@@ -449,59 +513,169 @@ async fn download_to_path(
         let mut file = tokio::fs::File::create(&temp_path)
             .await
             .map_err(InvocationError::Io)?;
-        let mut iter = client.iter_download(media);
+        let mut current_media = media.clone();
         let mut received: u64 = 0;
+        let mut ref_refreshes: usize = 0;
+        let mut transient_retries: usize = 0;
+        let mut flood_retries: usize = 0;
 
-        while let Some(chunk) = iter.next().await? {
-            file.write_all(&chunk).await.map_err(InvocationError::Io)?;
-            received += chunk.len() as u64;
-
-            let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
-            let speed_bps = received as f64 / elapsed;
-            let total = info.size.max(received);
-            let percent = if total > 0 {
-                ((received as f64 / total as f64) * 1000.0).round() / 10.0
-            } else {
-                0.0
-            };
-            let eta_seconds = if speed_bps > 0.0 && total > received {
-                Some((((total - received) as f64 / speed_bps) * 10.0).round() / 10.0)
-            } else {
-                None
-            };
-
-            if let Ok(mut map) = active.lock()
-                && let Some(entry) = map.get_mut(&key)
-            {
-                entry.received_bytes = received;
-                entry.total_bytes = total;
-                entry.speed_bps = (speed_bps * 10.0).round() / 10.0;
-                entry.percent = percent.min(100.0);
-                entry.eta_seconds = eta_seconds;
-                entry.updated_at = unix_now_f64();
+        loop {
+            // Telegram upload.getFile with precise=false requires offset % limit == 0.
+            let chunk_u64 = DOWNLOAD_CHUNK_SIZE as u64;
+            let resume_chunks_u64 = received / chunk_u64;
+            let aligned = resume_chunks_u64 * chunk_u64;
+            if aligned != received {
+                file.set_len(aligned).await.map_err(InvocationError::Io)?;
+                file.seek(SeekFrom::Start(aligned))
+                    .await
+                    .map_err(InvocationError::Io)?;
+                received = aligned;
+            }
+            let skip_chunks = i32::try_from(resume_chunks_u64).unwrap_or(0);
+            let mut iter = client
+                .iter_download(&current_media)
+                .chunk_size(DOWNLOAD_CHUNK_SIZE);
+            if skip_chunks > 0 {
+                iter = iter.skip_chunks(skip_chunks);
             }
 
-            if last_emit_at.elapsed() >= Duration::from_millis(350) || received >= total {
-                last_emit_at = Instant::now();
-                emit_progress(sink, active);
+            let mut step_err: Option<InvocationError> = None;
+            loop {
+                match iter.next().await {
+                    Ok(Some(chunk)) => {
+                        file.write_all(&chunk).await.map_err(InvocationError::Io)?;
+                        received += chunk.len() as u64;
+                        transient_retries = 0;
+
+                        let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+                        let speed_bps = received as f64 / elapsed;
+                        let total = info.size.max(received);
+                        let percent = if total > 0 {
+                            ((received as f64 / total as f64) * 1000.0).round() / 10.0
+                        } else {
+                            0.0
+                        };
+                        let eta_seconds = if speed_bps > 0.0 && total > received {
+                            Some((((total - received) as f64 / speed_bps) * 10.0).round() / 10.0)
+                        } else {
+                            None
+                        };
+
+                        if let Ok(mut map) = active.lock()
+                            && let Some(entry) = map.get_mut(&key)
+                        {
+                            entry.received_bytes = received;
+                            entry.total_bytes = total;
+                            entry.speed_bps = (speed_bps * 10.0).round() / 10.0;
+                            entry.percent = percent.min(100.0);
+                            entry.eta_seconds = eta_seconds;
+                            entry.updated_at = unix_now_f64();
+                        }
+
+                        if last_emit_at.elapsed() >= Duration::from_millis(350) || received >= total
+                        {
+                            last_emit_at = Instant::now();
+                            emit_progress(sink, active);
+                        }
+                        if last_log_at.elapsed() >= Duration::from_secs(30) {
+                            last_log_at = Instant::now();
+                            info!(
+                                "Downloading {}/{}: {} / {}",
+                                info.chat_id,
+                                info.message_id,
+                                format_bytes(received),
+                                if info.size > 0 {
+                                    format_bytes(info.size)
+                                } else {
+                                    "unknown".into()
+                                }
+                            );
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        step_err = Some(e);
+                        break;
+                    }
+                }
             }
-            if last_log_at.elapsed() >= Duration::from_secs(30) {
-                last_log_at = Instant::now();
-                info!(
-                    "Downloading {}/{}: {} / {}",
+
+            let Some(err) = step_err else {
+                file.flush().await.map_err(InvocationError::Io)?;
+                return Ok(received);
+            };
+
+            if is_file_reference_error(&err) && ref_refreshes < MAX_FILE_REF_REFRESHES {
+                ref_refreshes += 1;
+                warn!(
+                    "File reference expired for {}/{} at {} ({}/{}); refreshing original message...",
                     info.chat_id,
                     info.message_id,
                     format_bytes(received),
-                    if info.size > 0 {
-                        format_bytes(info.size)
-                    } else {
-                        "unknown".into()
-                    }
+                    ref_refreshes,
+                    MAX_FILE_REF_REFRESHES
                 );
+                match refresh_message_media(client, message, peer_ref_hint).await {
+                    Ok(fresh_media) => {
+                        current_media = fresh_media;
+                        continue;
+                    }
+                    Err(refresh_err) => {
+                        warn!(
+                            "Unable to refresh file reference for {}/{}: {}",
+                            info.chat_id, info.message_id, refresh_err
+                        );
+                        return Err(err);
+                    }
+                }
             }
+
+            if let InvocationError::Rpc(ref rpc) = err
+                && rpc.code == 420
+                && flood_retries < MAX_FLOOD_RETRIES
+            {
+                let wait_secs = rpc.value.unwrap_or(15) as u64;
+                if wait_secs <= 120 {
+                    flood_retries += 1;
+                    warn!(
+                        "Flood wait {}s while downloading {}/{} at {}; pausing and resuming ({}/{})...",
+                        wait_secs,
+                        info.chat_id,
+                        info.message_id,
+                        format_bytes(received),
+                        flood_retries,
+                        MAX_FLOOD_RETRIES
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait_secs + 1)).await;
+                    if wait_secs >= 25
+                        && let Ok(fresh_media) =
+                            refresh_message_media(client, message, peer_ref_hint).await
+                    {
+                        current_media = fresh_media;
+                    }
+                    continue;
+                }
+            }
+
+            if is_transient_download_error(&err) && transient_retries < MAX_TRANSIENT_RETRIES {
+                transient_retries += 1;
+                let backoff = (transient_retries as u64 * 2).min(10);
+                warn!(
+                    "Transient download error for {}/{} at {} ({}/{}, retry in {}s): {}",
+                    info.chat_id,
+                    info.message_id,
+                    format_bytes(received),
+                    transient_retries,
+                    MAX_TRANSIENT_RETRIES,
+                    backoff,
+                    err
+                );
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
+                continue;
+            }
+
+            return Err(err);
         }
-        file.flush().await.map_err(InvocationError::Io)?;
-        Ok(received)
     }
     .await;
 

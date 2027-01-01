@@ -493,9 +493,14 @@ impl DownloaderService {
         Ok(tokio::spawn(async move {
             while let Ok(update) = stream.next().await {
                 if let Update::NewMessage(msg) = update {
-                    let (enabled, watched) = {
+                    let (enabled, watched, peer_hint) = {
                         let m = svc.meta.read().unwrap();
-                        (m.listening_enabled, m.watched_peer_ids.clone())
+                        let hint = m
+                            .resolved_chats
+                            .iter()
+                            .find(|c| c.id == msg.peer_id().bot_api_dialog_id().unwrap_or(0))
+                            .map(|c| c.peer_ref);
+                        (m.listening_enabled, m.watched_peer_ids.clone(), hint)
                     };
                     if !enabled {
                         continue;
@@ -519,6 +524,7 @@ impl DownloaderService {
                             &svc_c.active_downloads,
                             Some(&sink),
                             &msg,
+                            peer_hint,
                             false,
                             None,
                             "watcher",
@@ -1381,6 +1387,7 @@ impl DownloaderService {
                         let sem_c = Arc::clone(&sem);
                         let active_c = Arc::clone(&self.active_downloads);
                         let sink_c = Arc::clone(&sink);
+                        let peer_hint = Some(chat.peer_ref);
                         join_set.spawn(async move {
                             download_message(
                                 &cli_c,
@@ -1390,6 +1397,7 @@ impl DownloaderService {
                                 &active_c,
                                 Some(&sink_c),
                                 &msg,
+                                peer_hint,
                                 false,
                                 None,
                                 "backfill",
@@ -1572,6 +1580,7 @@ impl DownloaderService {
             &self.active_downloads,
             Some(&sink),
             &msg,
+            Some(peer_ref),
             true,
             None,
             "retry",
@@ -1665,6 +1674,7 @@ impl DownloaderService {
             &self.active_downloads,
             Some(&sink),
             msg,
+            None,
             false,
             Some(&chat_label),
             "bot_direct",
@@ -1755,6 +1765,7 @@ impl DownloaderService {
                 &self.active_downloads,
                 Some(&sink),
                 &msg,
+                Some(peer_ref),
                 false,
                 None,
                 "link",
