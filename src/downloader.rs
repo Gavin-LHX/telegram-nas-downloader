@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::io::SeekFrom;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,6 @@ use grammers_mtsender::InvocationError;
 use grammers_session::types::PeerRef;
 use grammers_tl_types as tl;
 use serde::Serialize;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -20,10 +19,32 @@ use uuid::Uuid;
 use crate::config::{AppConfig, normalize_path, render_layout};
 use crate::db::StateStore;
 
-const DOWNLOAD_CHUNK_SIZE: i32 = 512 * 1024;
+const DOWNLOAD_CHUNK_SIZE: i32 = 256 * 1024;
+const FADVISE_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILE_REF_REFRESHES: usize = 6;
 const MAX_TRANSIENT_RETRIES: usize = 4;
 const MAX_FLOOD_RETRIES: usize = 3;
+
+fn advise_file_dontneed(file: &std::fs::File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if len > 0 {
+            let _ = unsafe {
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    offset as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
+}
 
 pub fn is_file_reference_error(err: &InvocationError) -> bool {
     match err {
@@ -510,11 +531,16 @@ async fn download_to_path(
     emit_progress(sink, active);
 
     let download_result: Result<u64, InvocationError> = async {
-        let mut file = tokio::fs::File::create(&temp_path)
-            .await
-            .map_err(InvocationError::Io)?;
+        let temp_create_path = temp_path.clone();
+        let mut file_opt = Some(
+            tokio::task::spawn_blocking(move || std::fs::File::create(&temp_create_path))
+                .await
+                .map_err(|e| InvocationError::Io(std::io::Error::other(e)))?
+                .map_err(InvocationError::Io)?,
+        );
         let mut current_media = media.clone();
         let mut received: u64 = 0;
+        let mut last_advised: u64 = 0;
         let mut ref_refreshes: usize = 0;
         let mut transient_retries: usize = 0;
         let mut flood_retries: usize = 0;
@@ -525,11 +551,20 @@ async fn download_to_path(
             let resume_chunks_u64 = received / chunk_u64;
             let aligned = resume_chunks_u64 * chunk_u64;
             if aligned != received {
-                file.set_len(aligned).await.map_err(InvocationError::Io)?;
-                file.seek(SeekFrom::Start(aligned))
-                    .await
-                    .map_err(InvocationError::Io)?;
+                let mut f = file_opt
+                    .take()
+                    .ok_or_else(|| InvocationError::Io(std::io::Error::other("missing file handle")))?;
+                let f = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+                    f.set_len(aligned)?;
+                    f.seek(SeekFrom::Start(aligned))?;
+                    Ok(f)
+                })
+                .await
+                .map_err(|e| InvocationError::Io(std::io::Error::other(e)))?
+                .map_err(InvocationError::Io)?;
+                file_opt = Some(f);
                 received = aligned;
+                last_advised = last_advised.min(aligned);
             }
             let skip_chunks = i32::try_from(resume_chunks_u64).unwrap_or(0);
             let mut iter = client
@@ -543,8 +578,36 @@ async fn download_to_path(
             loop {
                 match iter.next().await {
                     Ok(Some(chunk)) => {
-                        file.write_all(&chunk).await.map_err(InvocationError::Io)?;
-                        received += chunk.len() as u64;
+                        let chunk_len = chunk.len() as u64;
+                        let next_received = received + chunk_len;
+                        let should_advise =
+                            next_received.saturating_sub(last_advised) >= FADVISE_INTERVAL_BYTES;
+                        let advise_start = last_advised;
+                        let mut f = file_opt.take().ok_or_else(|| {
+                            InvocationError::Io(std::io::Error::other("missing file handle"))
+                        })?;
+                        let f = tokio::task::spawn_blocking(
+                            move || -> std::io::Result<std::fs::File> {
+                                f.write_all(&chunk)?;
+                                if should_advise {
+                                    let _ = f.sync_data();
+                                    advise_file_dontneed(
+                                        &f,
+                                        advise_start,
+                                        next_received.saturating_sub(advise_start),
+                                    );
+                                }
+                                Ok(f)
+                            },
+                        )
+                        .await
+                        .map_err(|e| InvocationError::Io(std::io::Error::other(e)))?
+                        .map_err(InvocationError::Io)?;
+                        file_opt = Some(f);
+                        received = next_received;
+                        if should_advise {
+                            last_advised = received;
+                        }
                         transient_retries = 0;
 
                         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
@@ -601,7 +664,17 @@ async fn download_to_path(
             }
 
             let Some(err) = step_err else {
-                file.flush().await.map_err(InvocationError::Io)?;
+                if let Some(mut f) = file_opt.take() {
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        f.flush()?;
+                        let _ = f.sync_data();
+                        advise_file_dontneed(&f, 0, received);
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| InvocationError::Io(std::io::Error::other(e)))?
+                    .map_err(InvocationError::Io)?;
+                }
                 return Ok(received);
             };
 

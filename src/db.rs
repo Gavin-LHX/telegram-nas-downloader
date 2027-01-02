@@ -111,6 +111,15 @@ impl StateStore {
         })
     }
 
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch(
+                "PRAGMA wal_checkpoint(PASSIVE);
+                 PRAGMA shrink_memory;",
+            );
+        }
+    }
+
     pub fn message_status(&self, chat_id: i64, message_id: i32) -> Option<String> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(

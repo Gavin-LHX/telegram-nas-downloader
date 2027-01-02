@@ -163,6 +163,15 @@ impl RusqliteSession {
         })
     }
 
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch(
+                "PRAGMA wal_checkpoint(PASSIVE);
+                 PRAGMA shrink_memory;",
+            );
+        }
+    }
+
     pub fn clear_auth(&self) -> Result<(), SessionError> {
         let conn = self.conn.lock().map_err(|_| SessionError::Poisoned)?;
         conn.execute_batch(
@@ -328,10 +337,98 @@ impl Session for RusqliteSession {
 
     fn cache_peers(&self, peers: Vec<PeerInfo>) -> BoxFuture<'_, Result<(), Self::Error>> {
         let res = (|| -> Result<(), SessionError> {
-            for p in peers {
-                self.cache_peer_sync(p)?;
+            if peers.is_empty() {
+                return Ok(());
             }
-            Ok(())
+            let conn = self.conn.lock().map_err(|_| SessionError::Poisoned)?;
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| -> Result<(), SessionError> {
+                let mut select_stmt = conn.prepare_cached(
+                    "SELECT peer_id, hash, subtype FROM gr_peer_info WHERE peer_id = ?1 LIMIT 1",
+                )?;
+                let mut upsert_stmt = conn.prepare_cached(
+                    "INSERT OR REPLACE INTO gr_peer_info (peer_id, hash, subtype) VALUES (?1, ?2, ?3)",
+                )?;
+                for peer in peers {
+                    let pid = peer.id();
+                    let dialog_id = pid.bot_api_dialog_id_unchecked();
+                    let existing: Option<PeerInfo> = select_stmt
+                        .query_row(params![dialog_id], |row| {
+                            let raw_pid: i64 = row.get(0)?;
+                            let hash: Option<i64> = row.get(1)?;
+                            let subtype: Option<u8> =
+                                row.get::<_, Option<i64>>(2)?.map(|s| s as u8);
+                            Ok(match pid.kind() {
+                                PeerKind::User => PeerInfo::User {
+                                    id: PeerId::user_unchecked(raw_pid).bare_id_unchecked(),
+                                    auth: hash.map(PeerAuth::from_hash),
+                                    bot: subtype.map(|s| s & (PeerSubtype::UserBot as u8) != 0),
+                                    is_self: subtype
+                                        .map(|s| s & (PeerSubtype::UserSelf as u8) != 0),
+                                },
+                                PeerKind::Chat => PeerInfo::Chat {
+                                    id: pid.bare_id_unchecked(),
+                                },
+                                PeerKind::Channel => PeerInfo::Channel {
+                                    id: pid.bare_id_unchecked(),
+                                    auth: hash.map(PeerAuth::from_hash),
+                                    kind: subtype.and_then(|s| {
+                                        if (s & (PeerSubtype::Gigagroup as u8))
+                                            == (PeerSubtype::Gigagroup as u8)
+                                        {
+                                            Some(ChannelKind::Gigagroup)
+                                        } else if s & (PeerSubtype::Broadcast as u8) != 0 {
+                                            Some(ChannelKind::Broadcast)
+                                        } else if s & (PeerSubtype::Megagroup as u8) != 0 {
+                                            Some(ChannelKind::Megagroup)
+                                        } else if s & (PeerSubtype::Community as u8) != 0 {
+                                            Some(ChannelKind::Community)
+                                        } else {
+                                            None
+                                        }
+                                    }),
+                                },
+                            })
+                        })
+                        .optional()?;
+                    let merged = if let Some(mut ex) = existing {
+                        ex.extend_info(&peer);
+                        ex
+                    } else {
+                        peer
+                    };
+                    let subtype: Option<i64> = match merged {
+                        PeerInfo::User { bot, is_self, .. } => {
+                            match (bot.unwrap_or(false), is_self.unwrap_or(false)) {
+                                (true, true) => Some(PeerSubtype::UserSelfBot as i64),
+                                (true, false) => Some(PeerSubtype::UserBot as i64),
+                                (false, true) => Some(PeerSubtype::UserSelf as i64),
+                                (false, false) => None,
+                            }
+                        }
+                        PeerInfo::Chat { .. } => None,
+                        PeerInfo::Channel { kind, .. } => kind.map(|k| match k {
+                            ChannelKind::Megagroup => PeerSubtype::Megagroup as i64,
+                            ChannelKind::Broadcast => PeerSubtype::Broadcast as i64,
+                            ChannelKind::Gigagroup => PeerSubtype::Gigagroup as i64,
+                            ChannelKind::Community => PeerSubtype::Community as i64,
+                        }),
+                    };
+                    let hash = merged.auth().map(|a| a.hash());
+                    upsert_stmt.execute(params![dialog_id, hash, subtype])?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT")?;
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(e)
+                }
+            }
         })();
         Box::pin(async move { res })
     }

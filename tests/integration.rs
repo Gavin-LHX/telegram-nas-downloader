@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use telegram_nas_downloader::auth::{
-    SESSION_COOKIE_NAME, SESSION_HEADER_NAME, verify_telegram_init_data,
+    SESSION_COOKIE_NAME, SESSION_HEADER_NAME, WebAuthManager, verify_telegram_init_data,
 };
 use telegram_nas_downloader::bot::{
     TelegramPeerTarget, make_webview_button, parse_telegram_message_links,
@@ -22,7 +22,7 @@ use telegram_nas_downloader::config::{load_config, render_layout, validate_layou
 use telegram_nas_downloader::db::StateStore;
 use telegram_nas_downloader::downloader::{is_file_reference_error, is_transient_download_error};
 use telegram_nas_downloader::events::{EventHub, LogRingBuffer};
-use telegram_nas_downloader::service::DownloaderService;
+use telegram_nas_downloader::service::{DownloaderService, read_process_memory};
 use telegram_nas_downloader::web::build_router;
 use telegram_nas_downloader::xray::{build_vless_outbound, read_xray_status, write_xray_config};
 
@@ -324,6 +324,15 @@ async fn test_web_router_open_mode_and_file_streaming() {
     assert_eq!(resp.status(), StatusCode::OK);
     let overview_json = read_json(resp).await;
     assert_eq!(overview_json["stats"]["counts"]["done"], 1);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            overview_json["status"]["memory"]["rss_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+    }
 
     // Update chats API.
     let resp = app
@@ -635,4 +644,49 @@ fn test_download_error_classifiers_for_file_reference_and_transient() {
     });
     assert!(!is_file_reference_error(&timeout));
     assert!(is_transient_download_error(&timeout));
+}
+
+#[test]
+fn test_memory_hardening_log_truncation_auth_pruning_sqlite_shrink_and_proc_mem() {
+    // 1. LogRingBuffer truncates huge messages so logs cannot bloat RAM.
+    let hub = Arc::new(EventHub::new(16));
+    let logs = LogRingBuffer::new(Arc::clone(&hub), 4);
+    let huge = "A".repeat(4096);
+    logs.push("INFO", "test", huge);
+    let recent = logs.recent(10, None);
+    assert_eq!(recent.len(), 1);
+    assert!(recent[0].message.ends_with("…[truncated]"));
+    assert!(recent[0].message.chars().count() <= 1040);
+
+    // Ring capacity stays strictly bounded.
+    for i in 0..20 {
+        logs.push("INFO", "test", format!("msg-{i}"));
+    }
+    assert_eq!(logs.recent(100, None).len(), 4);
+
+    // 2. WebAuthManager rate-limiter stays bounded even under IP flood.
+    let auth = WebAuthManager::new(Some("topsecret".into()));
+    for i in 0..1500 {
+        let ip = format!("10.0.{}.{}", i / 256, i % 256);
+        assert!(!auth.is_rate_limited(&ip));
+        assert!(!auth.verify_password("wrong", &ip));
+    }
+    assert!(auth.verify_password("topsecret", "192.168.1.2"));
+
+    // 3. StateStore shrink_memory executes cleanly after writes.
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("mem_test.sqlite3");
+    let store = StateStore::open(&db_path).unwrap();
+    let clip = dir.path().join("video.mp4");
+    store.mark_done(-1001, 1, Some("doc:1"), "Demo", &clip, 4096);
+    store.shrink_memory();
+    assert!(store.has_finished_message(-1001, 1));
+
+    // 4. Linux /proc/self/status memory probe works.
+    #[cfg(target_os = "linux")]
+    {
+        let mem = read_process_memory().expect("read_process_memory should work on Linux");
+        assert!(mem.rss_bytes > 0);
+        assert!(mem.hwm_bytes >= mem.rss_bytes);
+    }
 }

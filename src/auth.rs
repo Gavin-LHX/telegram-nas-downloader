@@ -12,6 +12,7 @@ pub const SESSION_COOKIE_NAME: &str = "tgnas_session";
 pub const SESSION_HEADER_NAME: &str = "x-auth-token";
 pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 const MAX_LOGIN_ATTEMPTS: usize = 10;
+const MAX_TRACKED_IPS: usize = 1024;
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(300);
 const MINIAPP_MAX_AGE_SECS: i64 = 24 * 3600;
 
@@ -164,15 +165,23 @@ impl WebAuthManager {
             return false;
         };
         let now = Instant::now();
-        let entry = g.failed_attempts.entry(client_ip.to_string()).or_default();
-        while let Some(&front) = entry.front() {
-            if now.duration_since(front) > ATTEMPT_WINDOW {
-                entry.pop_front();
-            } else {
-                break;
+        let limited = if let Some(entry) = g.failed_attempts.get_mut(client_ip) {
+            while let Some(&front) = entry.front() {
+                if now.duration_since(front) > ATTEMPT_WINDOW {
+                    entry.pop_front();
+                } else {
+                    break;
+                }
             }
-        }
-        entry.len() >= MAX_LOGIN_ATTEMPTS
+            let is_lim = entry.len() >= MAX_LOGIN_ATTEMPTS;
+            if entry.is_empty() {
+                g.failed_attempts.remove(client_ip);
+            }
+            is_lim
+        } else {
+            false
+        };
+        limited
     }
 
     pub fn verify_password(&self, candidate: &str, client_ip: &str) -> bool {
@@ -183,16 +192,32 @@ impl WebAuthManager {
             return true;
         };
         let now = Instant::now();
-        let entry = g.failed_attempts.entry(client_ip.to_string()).or_default();
-        while let Some(&front) = entry.front() {
-            if now.duration_since(front) > ATTEMPT_WINDOW {
-                entry.pop_front();
-            } else {
-                break;
+        if g.failed_attempts.len() > MAX_TRACKED_IPS {
+            g.failed_attempts.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) > ATTEMPT_WINDOW {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+            if g.failed_attempts.len() > MAX_TRACKED_IPS {
+                g.failed_attempts.clear();
             }
         }
-        if entry.len() >= MAX_LOGIN_ATTEMPTS {
-            return false;
+        if let Some(entry) = g.failed_attempts.get_mut(client_ip) {
+            while let Some(&front) = entry.front() {
+                if now.duration_since(front) > ATTEMPT_WINDOW {
+                    entry.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if entry.len() >= MAX_LOGIN_ATTEMPTS {
+                return false;
+            }
         }
         let matched = candidate.len() == expected.len()
             && bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()));

@@ -356,6 +356,7 @@ async fn run_headless(config_path: &Path) -> Result<(), String> {
 
     service.connect_telegram(true).await;
     let _ = service.bot.start(Arc::clone(&service)).await;
+    service.spawn_memory_hygiene();
     info!("Listening for new Telegram video messages. Press Ctrl+C to stop.");
     shutdown_signal().await;
     service.shutdown().await;

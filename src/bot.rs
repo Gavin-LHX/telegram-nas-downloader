@@ -1,18 +1,21 @@
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use grammers_client::Client;
 use grammers_client::message::{Button, InputMessage, ReplyMarkup};
 use grammers_client::update::{CallbackQuery, Update};
-use grammers_mtsender::{ConnectionParams, SenderPool, UpdatesConfiguration};
+use grammers_mtsender::{
+    ConnectionParams, InvocationError, SenderPool, SenderPoolHandle, UpdatesConfiguration,
+};
 use grammers_session::Session;
 use grammers_session::types::PeerId;
 use grammers_tl_types as tl;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
@@ -126,8 +129,29 @@ pub struct BotStatus {
     pub allow_direct_downloads: bool,
 }
 
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(mut self) -> JoinHandle<()> {
+        self.0.take().expect("handle already disarmed")
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
 struct BotRuntime {
     client: Client,
+    pool_handle: SenderPoolHandle,
     session: Arc<RusqliteSession>,
     pool_task: JoinHandle<()>,
     updates_task: JoinHandle<()>,
@@ -245,14 +269,16 @@ impl TelegramBotController {
             );
             let mut params = ConnectionParams::default();
             params.proxy_url = proxy_bridge.effective_socks5_url.clone();
+            params.updates_channel_capacity = NonZeroUsize::new(32).unwrap();
 
             let pool = SenderPool::with_configuration(Arc::clone(&session), cfg.telegram.api_id, params);
+            let pool_handle = pool.handle.thin.clone();
             let client = Client::new(pool.handle);
             let updates_rx = pool.updates;
             let runner = pool.runner;
-            let pool_task = tokio::spawn(async move {
+            let pool_guard = AbortOnDrop::new(tokio::spawn(async move {
                 runner.run().await;
-            });
+            }));
 
             let authorized = tokio::time::timeout(Duration::from_secs(20), client.is_authorized())
                 .await
@@ -298,13 +324,27 @@ impl TelegramBotController {
 
             let svc_clone = Arc::clone(&service);
             let bot_client_clone = client.clone();
+            let bot_concurrency = Arc::new(Semaphore::new(4));
             let updates_task = tokio::spawn(async move {
-                while let Ok(update) = update_stream.next().await {
-                    let svc = Arc::clone(&svc_clone);
-                    let cli = bot_client_clone.clone();
-                    tokio::spawn(async move {
-                        handle_bot_update(svc, cli, update).await;
-                    });
+                loop {
+                    match update_stream.next().await {
+                        Ok(update) => {
+                            let Ok(permit) = bot_concurrency.clone().acquire_owned().await else {
+                                break;
+                            };
+                            let svc = Arc::clone(&svc_clone);
+                            let cli = bot_client_clone.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                handle_bot_update(svc, cli, update).await;
+                            });
+                        }
+                        Err(InvocationError::Dropped(_)) => break,
+                        Err(err) => {
+                            warn!("Bot update stream transient error: {}", err);
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
                 }
             });
 
@@ -315,8 +355,9 @@ impl TelegramBotController {
 
             Ok(BotRuntime {
                 client,
+                pool_handle,
                 session,
-                pool_task,
+                pool_task: pool_guard.disarm(),
                 updates_task,
                 _proxy_bridge: proxy_bridge,
             })
@@ -333,6 +374,21 @@ impl TelegramBotController {
             }
         }
         self.status_dict(&service)
+    }
+
+    pub async fn run_memory_hygiene(&self, disconnect_media_dcs: bool) {
+        let guard = self.lifecycle.lock().await;
+        if let Some(rt) = guard.as_ref() {
+            rt.session.shrink_memory();
+            if disconnect_media_dcs {
+                let home_dc = rt.session.home_dc_id().unwrap_or(2);
+                for dc in 1..=5 {
+                    if dc != home_dc {
+                        let _ = rt.pool_handle.disconnect_from_dc(dc);
+                    }
+                }
+            }
+        }
     }
 
     pub async fn stop(&self) {

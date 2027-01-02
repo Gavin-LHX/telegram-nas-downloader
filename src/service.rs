@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -9,7 +10,9 @@ use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, UpdatesConfiguration};
+use grammers_mtsender::{
+    ConnectionParams, InvocationError, SenderPool, SenderPoolHandle, UpdatesConfiguration,
+};
 use grammers_session::Session;
 use grammers_session::types::{PeerId, PeerKind, PeerRef};
 use grammers_tl_types as tl;
@@ -19,8 +22,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use serde_yaml_ng::Value as YamlValue;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
-use tokio::task::JoinHandle;
-use tracing::{error, info};
+use tokio::task::{JoinHandle, JoinSet};
+use tracing::{error, info, warn};
 
 use crate::auth::{WebAuthManager, verify_telegram_init_data_default};
 use crate::bot::{
@@ -120,11 +123,70 @@ pub struct DiskUsage {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessMemory {
+    pub rss_bytes: u64,
+    pub hwm_bytes: u64,
+    pub anon_bytes: u64,
+}
+
+pub fn read_process_memory() -> Option<ProcessMemory> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        let parse_kb = |prefix: &str| -> u64 {
+            text.lines()
+                .find_map(|l| l.strip_prefix(prefix))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+                * 1024
+        };
+        let rss_bytes = parse_kb("VmRSS:");
+        let hwm_bytes = parse_kb("VmHWM:");
+        let anon_bytes = parse_kb("RssAnon:");
+        if rss_bytes == 0 && hwm_bytes == 0 {
+            return None;
+        }
+        Some(ProcessMemory {
+            rss_bytes,
+            hwm_bytes,
+            anon_bytes,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(mut self) -> JoinHandle<()> {
+        self.0.take().expect("handle already disarmed")
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
 struct UserRuntime {
     client: Client,
+    pool_handle: SenderPoolHandle,
     session: Arc<RusqliteSession>,
     pool_task: JoinHandle<()>,
     updates_task: JoinHandle<()>,
+    watcher_task: Option<JoinHandle<()>>,
     _proxy_bridge: ProxyBridge,
 }
 
@@ -172,6 +234,7 @@ pub struct DownloaderService {
     backfill_cancel: RwLock<Option<Arc<AtomicBool>>>,
     backfill_running: AtomicBool,
     retry_running: AtomicBool,
+    hygiene_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DownloaderService {
@@ -253,6 +316,7 @@ impl DownloaderService {
             backfill_cancel: RwLock::new(None),
             backfill_running: AtomicBool::new(false),
             retry_running: AtomicBool::new(false),
+            hygiene_task: Mutex::new(None),
         }))
     }
 
@@ -334,10 +398,84 @@ impl DownloaderService {
             let _ = svc2.bot.start(Arc::clone(&svc2)).await;
             svc2.publish_status();
         });
+        self.spawn_memory_hygiene();
+    }
+
+    pub fn spawn_memory_hygiene(self: &Arc<Self>) {
+        let svc3 = Arc::clone(self);
+        let hygiene = tokio::spawn(async move {
+            let mut ticks: u64 = 0;
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            interval.tick().await; // skip immediate tick
+            loop {
+                interval.tick().await;
+                ticks += 1;
+                svc3.run_memory_hygiene(ticks.is_multiple_of(6)).await;
+            }
+        });
+        if let Ok(mut guard) = self.hygiene_task.lock()
+            && let Some(prev) = guard.replace(hygiene)
+        {
+            prev.abort();
+        }
+    }
+
+    pub async fn run_memory_hygiene(&self, log_summary: bool) {
+        self.store().shrink_memory();
+        let is_idle = !self.backfill_running.load(Ordering::Relaxed)
+            && !self.retry_running.load(Ordering::Relaxed)
+            && self
+                .active_downloads
+                .lock()
+                .map(|m| m.is_empty())
+                .unwrap_or(false);
+
+        {
+            let rt_guard = self.user_runtime.lock().await;
+            if let Some(rt) = rt_guard.as_ref() {
+                rt.session.shrink_memory();
+                if is_idle {
+                    let home_dc = rt.session.home_dc_id().unwrap_or(2);
+                    for dc in 1..=5 {
+                        if dc != home_dc {
+                            let _ = rt.pool_handle.disconnect_from_dc(dc);
+                        }
+                    }
+                }
+            }
+        }
+        self.bot.run_memory_hygiene(is_idle).await;
+
+        {
+            let mut m = self.meta.write().unwrap();
+            if m.dialogs_fetched_at
+                .map(|t| t.elapsed() >= Duration::from_secs(60))
+                .unwrap_or(false)
+                && !m.dialogs_cache.is_empty()
+            {
+                m.dialogs_cache.clear();
+                m.dialogs_cache.shrink_to_fit();
+            }
+        }
+
+        if log_summary && let Some(mem) = read_process_memory() {
+            info!(
+                "Memory check: RSS={:.1} MB, HWM={:.1} MB, Anon={:.1} MB (idle={})",
+                mem.rss_bytes as f64 / 1024.0 / 1024.0,
+                mem.hwm_bytes as f64 / 1024.0 / 1024.0,
+                mem.anon_bytes as f64 / 1024.0 / 1024.0,
+                is_idle
+            );
+        }
     }
 
     pub async fn shutdown(self: &Arc<Self>) {
         info!("Shutting down Telegram NAS Downloader.");
+        if let Ok(mut guard) = self.hygiene_task.lock()
+            && let Some(h) = guard.take()
+        {
+            h.abort();
+        }
         self.stop_backfill();
         self.cancel_qr_task().await;
         self.bot.stop().await;
@@ -352,6 +490,9 @@ impl DownloaderService {
         let mut rt_guard = self.user_runtime.lock().await;
         if let Some(rt) = rt_guard.take() {
             rt.updates_task.abort();
+            if let Some(wt) = rt.watcher_task {
+                wt.abort();
+            }
             rt.client.disconnect();
             rt.pool_task.abort();
             let _ = rt.session;
@@ -403,40 +544,48 @@ impl DownloaderService {
             );
             let mut params = ConnectionParams::default();
             params.proxy_url = proxy_bridge.effective_socks5_url.clone();
+            params.updates_channel_capacity = NonZeroUsize::new(32).unwrap();
 
             let pool = SenderPool::with_configuration(
                 Arc::clone(&session),
                 cfg.telegram.api_id,
                 params,
             );
+            let pool_handle = pool.handle.thin.clone();
             let client = Client::new(pool.handle);
             let updates_rx = pool.updates;
             let runner = pool.runner;
-            let pool_task = tokio::spawn(async move {
+            let pool_guard = AbortOnDrop::new(tokio::spawn(async move {
                 runner.run().await;
-            });
+            }));
 
             let authorized = tokio::time::timeout(Duration::from_secs(20), client.is_authorized())
                 .await
                 .map_err(|_| "连接 Telegram 服务器超时，请检查网络或代理设置。".to_string())?
                 .map_err(|e| format!("连接 Telegram 失败: {e}"))?;
 
-            let updates_task = if authorized {
-                self.spawn_user_updates_loop(&client, updates_rx).await?
+            let (updates_task, watcher_task) = if authorized {
+                let (u, w) = self.spawn_user_updates_loop(&client, updates_rx).await?;
+                (u, Some(w))
             } else {
                 // Keep updates_rx alive in a drain task until login succeeds, or re-attach on login.
                 let mut rx = updates_rx;
-                tokio::spawn(async move {
-                    while rx.recv().await.is_some() {}
-                })
+                (
+                    tokio::spawn(async move {
+                        while rx.recv().await.is_some() {}
+                    }),
+                    None,
+                )
             };
 
             Ok((
                 UserRuntime {
                     client,
+                    pool_handle,
                     session,
-                    pool_task,
+                    pool_task: pool_guard.disarm(),
                     updates_task,
+                    watcher_task,
                     _proxy_bridge: proxy_bridge,
                 },
                 authorized,
@@ -483,57 +632,115 @@ impl DownloaderService {
         self: &Arc<Self>,
         client: &Client,
         updates_rx: tokio::sync::mpsc::Receiver<grammers_session::updates::UpdatesLike>,
-    ) -> Result<JoinHandle<()>, String> {
+    ) -> Result<(JoinHandle<()>, JoinHandle<()>), String> {
         let mut stream = client
             .stream_updates(updates_rx, UpdatesConfiguration { catch_up: false })
             .await
             .map_err(|e| format!("Failed to initialize update stream: {e}"))?;
-        let svc = Arc::clone(self);
-        let cli = client.clone();
-        Ok(tokio::spawn(async move {
-            while let Ok(update) = stream.next().await {
-                if let Update::NewMessage(msg) = update {
-                    let (enabled, watched, peer_hint) = {
-                        let m = svc.meta.read().unwrap();
-                        let hint = m
-                            .resolved_chats
-                            .iter()
-                            .find(|c| c.id == msg.peer_id().bot_api_dialog_id().unwrap_or(0))
-                            .map(|c| c.peer_ref);
-                        (m.listening_enabled, m.watched_peer_ids.clone(), hint)
+
+        // Bounded lightweight queue storing ONLY (chat_id, message_id, peer_ref) — 24 bytes each.
+        // Avoids pinning hundreds of full Message + PeerMap objects in RAM during channel bursts
+        // and fetches a fresh file_reference when a download worker picks up the item.
+        let (queue_tx, mut queue_rx) = tokio::sync::mpsc::channel::<(i64, i32, Option<PeerRef>)>(128);
+
+        let svc_w = Arc::clone(self);
+        let cli_w = client.clone();
+        let watcher_task = tokio::spawn(async move {
+            let mut in_flight = JoinSet::new();
+            while let Some((cid, msg_id, peer_hint)) = queue_rx.recv().await {
+                while in_flight.try_join_next().is_some() {}
+                let max_in_flight = svc_w.config().download.workers.max(1);
+                while in_flight.len() >= max_in_flight {
+                    if in_flight.join_next().await.is_none() {
+                        break;
+                    }
+                }
+                let svc_c = Arc::clone(&svc_w);
+                let cli_c = cli_w.clone();
+                in_flight.spawn(async move {
+                    let peer_ref = match peer_hint {
+                        Some(p) => p,
+                        None => match svc_c.peer_ref_for_chat_id(&cli_c, cid).await {
+                            Ok(p) => p,
+                            Err(e) => {
+                                warn!("Unable to resolve watched chat {}: {}", cid, e);
+                                return;
+                            }
+                        },
                     };
-                    if !enabled {
-                        continue;
+                    let fresh_msg = match cli_c.get_messages_by_id(peer_ref, &[msg_id]).await {
+                        Ok(mut list) => list.pop().flatten(),
+                        Err(e) => {
+                            warn!("Failed to fetch watched message {}/{}: {}", cid, msg_id, e);
+                            return;
+                        }
+                    };
+                    let Some(msg) = fresh_msg else {
+                        return;
+                    };
+                    let cfg = svc_c.config();
+                    let store = svc_c.store();
+                    let sem = svc_c.semaphore();
+                    let sink = svc_c.event_sink();
+                    let _ = download_message(
+                        &cli_c,
+                        &cfg,
+                        &store,
+                        &sem,
+                        &svc_c.active_downloads,
+                        Some(&sink),
+                        &msg,
+                        Some(peer_ref),
+                        false,
+                        None,
+                        "watcher",
+                    )
+                    .await;
+                });
+            }
+            in_flight.abort_all();
+        });
+
+        let svc = Arc::clone(self);
+        let updates_task = tokio::spawn(async move {
+            loop {
+                match stream.next().await {
+                    Ok(Update::NewMessage(msg)) => {
+                        let cid = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
+                        let (enabled, watched, peer_hint) = {
+                            let m = svc.meta.read().unwrap();
+                            let hint = m
+                                .resolved_chats
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .map(|c| c.peer_ref);
+                            (m.listening_enabled, m.watched_peer_ids.contains(&cid), hint)
+                        };
+                        if !enabled || !watched {
+                            continue;
+                        }
+                        if !is_video_message(&msg, &svc.config().download.video_extensions) {
+                            continue;
+                        }
+                        if queue_tx.try_send((cid, msg.id(), peer_hint)).is_err() {
+                            warn!(
+                                "Live watcher queue full (128 pending videos); skipped {}/{} (use backfill to catch up).",
+                                cid,
+                                msg.id()
+                            );
+                        }
                     }
-                    let cid = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
-                    if !watched.contains(&cid) {
-                        continue;
+                    Ok(_) => {}
+                    Err(InvocationError::Dropped(_)) => break,
+                    Err(err) => {
+                        warn!("Telegram update stream transient error: {}", err);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
-                    let svc_c = Arc::clone(&svc);
-                    let cli_c = cli.clone();
-                    tokio::spawn(async move {
-                        let cfg = svc_c.config();
-                        let store = svc_c.store();
-                        let sem = svc_c.semaphore();
-                        let sink = svc_c.event_sink();
-                        let _ = download_message(
-                            &cli_c,
-                            &cfg,
-                            &store,
-                            &sem,
-                            &svc_c.active_downloads,
-                            Some(&sink),
-                            &msg,
-                            peer_hint,
-                            false,
-                            None,
-                            "watcher",
-                        )
-                        .await;
-                    });
                 }
             }
-        }))
+        });
+
+        Ok((updates_task, watcher_task))
     }
 
     async fn on_authorized_locked(
@@ -2410,6 +2617,7 @@ impl DownloaderService {
             "workers": cfg.download.workers,
             "qr_status": m.qr_state.status,
             "bot": self.bot.status_dict(self),
+            "memory": read_process_memory(),
         })
     }
 

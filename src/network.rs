@@ -1,14 +1,17 @@
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
 
 use crate::config::ConfigError;
+
+const MAX_BRIDGE_CONNS: usize = 64;
+const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct ParsedProxy {
@@ -139,8 +142,11 @@ impl ProxyBridge {
             });
         };
         if parsed.scheme == "socks5" {
+            // Pre-resolve domain hosts to IP literals so `grammers-mtsender` does not instantiate
+            // a fresh `hickory_resolver::Resolver` (and its `moka` cache) on every DC connection.
+            let effective = resolve_socks5_host_to_ip(&parsed).await;
             return Ok(Self {
-                effective_socks5_url: Some(parsed.raw_url),
+                effective_socks5_url: Some(effective),
                 handle: None,
             });
         }
@@ -155,18 +161,63 @@ impl ProxyBridge {
         let upstream = parsed.clone();
 
         let handle = tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let upstream = upstream.clone();
-                tokio::spawn(async move {
-                    let _ = relay_socks5_to_http_connect(client, upstream).await;
-                });
+            let mut relays = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = relays.join_next(), if !relays.is_empty() => {}
+                    accepted = listener.accept() => {
+                        let Ok((client, _)) = accepted else {
+                            break;
+                        };
+                        while relays.try_join_next().is_some() {}
+                        if relays.len() >= MAX_BRIDGE_CONNS {
+                            drop(client);
+                            continue;
+                        }
+                        let upstream = upstream.clone();
+                        relays.spawn(async move {
+                            let _ = relay_socks5_to_http_connect(client, upstream).await;
+                        });
+                    }
+                }
             }
+            relays.abort_all();
         });
 
         Ok(Self {
             effective_socks5_url: Some(format!("socks5://127.0.0.1:{}", local_addr.port())),
             handle: Some(handle),
         })
+    }
+}
+
+async fn resolve_socks5_host_to_ip(parsed: &ParsedProxy) -> String {
+    let bare_host = parsed.host.trim_matches(|c| c == '[' || c == ']');
+    if bare_host.parse::<IpAddr>().is_ok() {
+        return parsed.raw_url.clone();
+    }
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((bare_host, parsed.port)),
+    )
+    .await;
+    let Ok(Ok(mut addrs)) = resolved else {
+        return parsed.raw_url.clone();
+    };
+    let Some(first) = addrs.next() else {
+        return parsed.raw_url.clone();
+    };
+    let Ok(mut u) = Url::parse(&parsed.raw_url) else {
+        return parsed.raw_url.clone();
+    };
+    let ip_str = match first.ip() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    if u.set_host(Some(&ip_str)).is_ok() {
+        u.to_string()
+    } else {
+        parsed.raw_url.clone()
     }
 }
 
@@ -182,11 +233,30 @@ async fn relay_socks5_to_http_connect(
     mut client: TcpStream,
     upstream: ParsedProxy,
 ) -> std::io::Result<()> {
+    let mut proxy_stream = tokio::time::timeout(
+        BRIDGE_HANDSHAKE_TIMEOUT,
+        handshake_socks5_to_http_connect(&mut client, &upstream),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy handshake timed out"))??;
+
+    let Some(mut proxy_stream) = proxy_stream.take() else {
+        return Ok(());
+    };
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut proxy_stream, 8192, 8192)
+        .await;
+    Ok(())
+}
+
+async fn handshake_socks5_to_http_connect(
+    client: &mut TcpStream,
+    upstream: &ParsedProxy,
+) -> std::io::Result<Option<TcpStream>> {
     // 1. SOCKS5 greeting
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
     if head[0] != 0x05 {
-        return Ok(());
+        return Ok(None);
     }
     let nmethods = head[1] as usize;
     let mut methods = vec![0u8; nmethods];
@@ -200,7 +270,7 @@ async fn relay_socks5_to_http_connect(
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
-        return Ok(());
+        return Ok(None);
     }
     let target_host = match req[3] {
         0x01 => {
@@ -220,7 +290,7 @@ async fn relay_socks5_to_http_connect(
             client.read_exact(&mut b).await?;
             format!("[{}]", Ipv6Addr::from(b))
         }
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     let mut port_b = [0u8; 2];
     client.read_exact(&mut port_b).await?;
@@ -262,15 +332,14 @@ async fn relay_socks5_to_http_connect(
         let _ = client
             .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
-        return Ok(());
+        return Ok(None);
     }
 
-    // 4. Reply SOCKS5 success & copy bidirectionally
+    // 4. Reply SOCKS5 success
     client
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut proxy_stream).await;
-    Ok(())
+    Ok(Some(proxy_stream))
 }
 
 fn url_decode(s: &str) -> String {

@@ -91,13 +91,20 @@ impl LogRingBuffer {
             .duration_since(UNIX_EPOCH)
             .map(|d| (d.as_secs_f64() * 1000.0).round() / 1000.0)
             .unwrap_or(0.0);
+        let bounded_msg = if message.chars().count() > 1024 {
+            let mut s: String = message.chars().take(1024).collect();
+            s.push_str("…[truncated]");
+            s
+        } else {
+            message
+        };
         let entry = LogEntry {
             id,
             timestamp: now.format("%Y-%m-%d %H:%M:%S").to_string(),
             epoch,
             level: level.to_ascii_uppercase(),
             logger: logger.to_string(),
-            message,
+            message: bounded_msg,
         };
         if let Ok(mut buf) = self.entries.lock() {
             if buf.len() >= self.capacity {
