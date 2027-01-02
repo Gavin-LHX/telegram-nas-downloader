@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -106,6 +107,7 @@ const RESERVED_WINDOWS_NAMES: &[&str] = &[
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveDownload {
     pub key: String,
+    pub task_id: String,
     pub chat_id: i64,
     pub chat_title: String,
     pub message_id: i32,
@@ -118,6 +120,109 @@ pub struct ActiveDownload {
     pub eta_seconds: Option<f64>,
     pub started_at: f64,
     pub updated_at: f64,
+    #[serde(skip)]
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+pub fn cancel_active_download(
+    active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    task_id: &str,
+) -> bool {
+    let Ok(map) = active.lock() else {
+        return false;
+    };
+    if let Some(entry) = map.get(task_id) {
+        entry.cancel_flag.store(true, Ordering::Relaxed);
+        return true;
+    }
+    if let Some(entry) = map
+        .values()
+        .find(|entry| entry.task_id == task_id || entry.key == task_id)
+    {
+        entry.cancel_flag.store(true, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+pub fn matches_keyword_filters(
+    caption: &str,
+    filename: &str,
+    include: &[String],
+    exclude: &[String],
+) -> bool {
+    let has_include = include.iter().any(|k| !k.trim().is_empty());
+    let has_exclude = exclude.iter().any(|k| !k.trim().is_empty());
+    if !has_include && !has_exclude {
+        return true;
+    }
+    let caption_lower = caption.to_lowercase();
+    let filename_lower = filename.to_lowercase();
+    let matches_any = |keywords: &[String]| {
+        keywords.iter().any(|kw| {
+            let needle = kw.trim().to_lowercase();
+            !needle.is_empty()
+                && (caption_lower.contains(&needle) || filename_lower.contains(&needle))
+        })
+    };
+    if has_exclude && matches_any(exclude) {
+        return false;
+    }
+    if has_include && !matches_any(include) {
+        return false;
+    }
+    true
+}
+
+pub fn check_min_free_space(dir: &Path, min_free_gb: f64) -> Result<(), String> {
+    if !min_free_gb.is_finite() || min_free_gb <= 0.0 {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let mut probe = dir.to_path_buf();
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) if p != probe && !p.as_os_str().is_empty() => probe = p.to_path_buf(),
+                _ => {
+                    probe = PathBuf::from(".");
+                    break;
+                }
+            }
+        }
+        let c_path = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|_| format!("无法检查磁盘剩余空间：路径无效 ({})", dir.display()))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "无法检查磁盘剩余空间 ({}): {}",
+                probe.display(),
+                err
+            ));
+        }
+        let block = if stat.f_frsize > 0 {
+            stat.f_frsize as u128
+        } else {
+            stat.f_bsize as u128
+        };
+        let free_bytes = (stat.f_bavail as u128).saturating_mul(block);
+        let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        if free_gb < min_free_gb {
+            return Err(format!(
+                "磁盘剩余空间不足：当前可用 {:.2} GB，低于最低保留阈值 {:.2} GB",
+                free_gb, min_free_gb
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -332,6 +437,41 @@ pub async fn download_message(
             return DownloadOutcome::Skipped;
         }
 
+        if !matches_keyword_filters(
+            message.text(),
+            &info.filename,
+            &config.download.include_keywords,
+            &config.download.exclude_keywords,
+        ) {
+            let reason = "keyword filter";
+            store.mark_skipped(
+                info.chat_id,
+                info.message_id,
+                info.media_key.as_deref(),
+                &info.chat_title,
+                reason,
+                info.size,
+            );
+            info!("Skipped {}/{}: {}", info.chat_id, info.message_id, reason);
+            emit_download(
+                sink,
+                DownloadEventPayload {
+                    status: "skipped".into(),
+                    record_id: None,
+                    chat_id: info.chat_id,
+                    chat_title: info.chat_title,
+                    message_id: info.message_id,
+                    filename: info.filename,
+                    file_path: None,
+                    size: info.size,
+                    speed_bps: 0.0,
+                    error: Some(reason.into()),
+                    source: source.into(),
+                },
+            );
+            return DownloadOutcome::Skipped;
+        }
+
         if config.download.dedupe_by_media
             && let Some((_, _, existing_path)) = store.find_done_media(info.media_key.as_deref())
             && existing_path.exists()
@@ -430,6 +570,17 @@ pub async fn download_message(
         return DownloadOutcome::Failed;
     };
 
+    let space_dir = target_path
+        .parent()
+        .unwrap_or(&config.download.destination);
+    if let Err(err) = check_min_free_space(space_dir, config.download.min_free_gb) {
+        warn!(
+            "Aborted download {}/{} due to low disk space: {}",
+            info.chat_id, info.message_id, err
+        );
+        return fail_download(store, sink, &info, Some(&target_path), err, source);
+    }
+
     download_to_path(
         client,
         config,
@@ -440,11 +591,37 @@ pub async fn download_message(
         peer_ref_hint,
         &media,
         &info,
+        msg_date,
         &target_path,
         force,
         source,
     )
     .await
+}
+
+enum DownloadLoopError {
+    Cancelled,
+    Invocation(InvocationError),
+}
+
+impl From<InvocationError> for DownloadLoopError {
+    fn from(err: InvocationError) -> Self {
+        Self::Invocation(err)
+    }
+}
+
+async fn sleep_interruptible(duration: Duration, cancel_flag: &AtomicBool) -> bool {
+    let mut remaining = duration;
+    let step = Duration::from_millis(200);
+    while !remaining.is_zero() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        let chunk = remaining.min(step);
+        tokio::time::sleep(chunk).await;
+        remaining = remaining.saturating_sub(chunk);
+    }
+    cancel_flag.load(Ordering::Relaxed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,6 +635,7 @@ async fn download_to_path(
     peer_ref_hint: Option<PeerRef>,
     media: &Media,
     info: &MediaInfo,
+    msg_date: DateTime<Utc>,
     target_path: &Path,
     force_overwrite: bool,
     source: &str,
@@ -486,7 +664,7 @@ async fn download_to_path(
     }
 
     let temp_path = config.download.tmp_dir.join(format!(
-        "{}_{}_{}.download",
+        "{}_{}_{}.part",
         info.chat_id,
         info.message_id,
         Uuid::new_v4().simple()
@@ -502,6 +680,7 @@ async fn download_to_path(
     );
 
     let key = format!("{}:{}", info.chat_id, info.message_id);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     let wall_now = unix_now_f64();
     let started_at = Instant::now();
     let mut last_log_at = Instant::now() - Duration::from_secs(60);
@@ -513,6 +692,7 @@ async fn download_to_path(
             key.clone(),
             ActiveDownload {
                 key: key.clone(),
+                task_id: key.clone(),
                 chat_id: info.chat_id,
                 chat_title: info.chat_title.clone(),
                 message_id: info.message_id,
@@ -525,12 +705,13 @@ async fn download_to_path(
                 eta_seconds: None,
                 started_at: wall_now,
                 updated_at: wall_now,
+                cancel_flag: Arc::clone(&cancel_flag),
             },
         );
     }
     emit_progress(sink, active);
 
-    let download_result: Result<u64, InvocationError> = async {
+    let download_result: Result<u64, DownloadLoopError> = async {
         let temp_create_path = temp_path.clone();
         let mut file_opt = Some(
             tokio::task::spawn_blocking(move || std::fs::File::create(&temp_create_path))
@@ -544,8 +725,14 @@ async fn download_to_path(
         let mut ref_refreshes: usize = 0;
         let mut transient_retries: usize = 0;
         let mut flood_retries: usize = 0;
+        let limit_mbps = config.download.speed_limit_mbps;
 
         loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                drop(file_opt);
+                return Err(DownloadLoopError::Cancelled);
+            }
+
             // Telegram upload.getFile with precise=false requires offset % limit == 0.
             let chunk_u64 = DOWNLOAD_CHUNK_SIZE as u64;
             let resume_chunks_u64 = received / chunk_u64;
@@ -576,8 +763,16 @@ async fn download_to_path(
 
             let mut step_err: Option<InvocationError> = None;
             loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    drop(file_opt);
+                    return Err(DownloadLoopError::Cancelled);
+                }
                 match iter.next().await {
                     Ok(Some(chunk)) => {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            drop(file_opt);
+                            return Err(DownloadLoopError::Cancelled);
+                        }
                         let chunk_len = chunk.len() as u64;
                         let next_received = received + chunk_len;
                         let should_advise =
@@ -609,6 +804,23 @@ async fn download_to_path(
                             last_advised = received;
                         }
                         transient_retries = 0;
+
+                        if limit_mbps > 0.0 && limit_mbps.is_finite() {
+                            let expected_elapsed =
+                                received as f64 / (limit_mbps * 1024.0 * 1024.0);
+                            let delay_secs = expected_elapsed - started_at.elapsed().as_secs_f64();
+                            if delay_secs.is_finite()
+                                && delay_secs >= 0.001
+                                && sleep_interruptible(
+                                    Duration::from_secs_f64(delay_secs.min(60.0)),
+                                    &cancel_flag,
+                                )
+                                .await
+                            {
+                                drop(file_opt);
+                                return Err(DownloadLoopError::Cancelled);
+                            }
+                        }
 
                         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
                         let speed_bps = received as f64 / elapsed;
@@ -678,6 +890,11 @@ async fn download_to_path(
                 return Ok(received);
             };
 
+            if cancel_flag.load(Ordering::Relaxed) {
+                drop(file_opt);
+                return Err(DownloadLoopError::Cancelled);
+            }
+
             if is_file_reference_error(&err) && ref_refreshes < MAX_FILE_REF_REFRESHES {
                 ref_refreshes += 1;
                 warn!(
@@ -698,7 +915,7 @@ async fn download_to_path(
                             "Unable to refresh file reference for {}/{}: {}",
                             info.chat_id, info.message_id, refresh_err
                         );
-                        return Err(err);
+                        return Err(DownloadLoopError::Invocation(err));
                     }
                 }
             }
@@ -719,7 +936,10 @@ async fn download_to_path(
                         flood_retries,
                         MAX_FLOOD_RETRIES
                     );
-                    tokio::time::sleep(Duration::from_secs(wait_secs + 1)).await;
+                    if sleep_interruptible(Duration::from_secs(wait_secs + 1), &cancel_flag).await {
+                        drop(file_opt);
+                        return Err(DownloadLoopError::Cancelled);
+                    }
                     if wait_secs >= 25
                         && let Ok(fresh_media) =
                             refresh_message_media(client, message, peer_ref_hint).await
@@ -743,11 +963,14 @@ async fn download_to_path(
                     backoff,
                     err
                 );
-                tokio::time::sleep(Duration::from_secs(backoff)).await;
+                if sleep_interruptible(Duration::from_secs(backoff), &cancel_flag).await {
+                    drop(file_opt);
+                    return Err(DownloadLoopError::Cancelled);
+                }
                 continue;
             }
 
-            return Err(err);
+            return Err(DownloadLoopError::Invocation(err));
         }
     }
     .await;
@@ -812,9 +1035,40 @@ async fn download_to_path(
                     source: source.into(),
                 },
             );
+            let need_postprocess = config.download.generate_nfo
+                || (config.postprocess.emby_url.is_some()
+                    && config.postprocess.emby_api_key.is_some())
+                || config.postprocess.webhook_url.is_some();
+            if need_postprocess {
+                let meta = crate::postprocess::CompletedVideoMeta {
+                    chat_id: info.chat_id,
+                    chat_title: info.chat_title.clone(),
+                    message_id: info.message_id,
+                    caption: message.text().to_string(),
+                    file_path: target_path.to_path_buf(),
+                    size_bytes: size,
+                    date_utc: msg_date,
+                };
+                tokio::spawn(crate::postprocess::run_postprocess(config.clone(), meta));
+            }
             DownloadOutcome::Done
         }
-        Err(InvocationError::Rpc(rpc)) if rpc.code == 420 => {
+        Err(DownloadLoopError::Cancelled) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            warn!(
+                "Download cancelled by user for {}/{}",
+                info.chat_id, info.message_id
+            );
+            fail_download(
+                store,
+                sink,
+                info,
+                Some(target_path),
+                "已手动取消下载".into(),
+                source,
+            )
+        }
+        Err(DownloadLoopError::Invocation(InvocationError::Rpc(rpc))) if rpc.code == 420 => {
             let _ = tokio::fs::remove_file(&temp_path).await;
             let wait_secs = rpc.value.unwrap_or(30) as u64;
             let err_msg = format!("Telegram flood wait: retry after {wait_secs} seconds");
@@ -823,7 +1077,7 @@ async fn download_to_path(
             tokio::time::sleep(Duration::from_secs(wait_secs.min(300))).await;
             outcome
         }
-        Err(err) => {
+        Err(DownloadLoopError::Invocation(err)) => {
             let _ = tokio::fs::remove_file(&temp_path).await;
             error!(
                 "Failed to download {}/{}: {}",
@@ -1004,4 +1258,77 @@ pub fn unix_now_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_matches_keyword_filters() {
+        let empty: Vec<String> = vec![];
+        assert!(matches_keyword_filters("hello", "video.mp4", &empty, &empty));
+
+        let inc = vec!["4K".to_string(), "纪录片".to_string()];
+        let exc = vec!["预告".to_string(), "sample".to_string()];
+
+        assert!(matches_keyword_filters("Awesome 4k HDR", "clip.mp4", &inc, &empty));
+        assert!(matches_keyword_filters("", "我的纪录片_01.mkv", &inc, &empty));
+        assert!(!matches_keyword_filters("1080p clip", "clip.mp4", &inc, &empty));
+
+        assert!(!matches_keyword_filters("4K 预告片", "movie.mp4", &inc, &exc));
+        assert!(!matches_keyword_filters("4K full", "SAMPLE_cut.mp4", &inc, &exc));
+        assert!(matches_keyword_filters("4K full", "movie.mp4", &inc, &exc));
+
+        assert!(matches_keyword_filters(
+            "anything",
+            "video.mp4",
+            &["".to_string(), "   ".to_string()],
+            &["  ".to_string()],
+        ));
+    }
+
+    #[test]
+    fn test_check_min_free_space() {
+        let tmp = TempDir::new().unwrap();
+        assert!(check_min_free_space(tmp.path(), 0.0).is_ok());
+        assert!(check_min_free_space(tmp.path(), -5.0).is_ok());
+        assert!(check_min_free_space(&tmp.path().join("nonexistent/child"), 0.000001).is_ok());
+        let err = check_min_free_space(tmp.path(), 1_000_000_000.0).unwrap_err();
+        assert!(err.contains("磁盘剩余空间不足"));
+    }
+
+    #[test]
+    fn test_cancel_active_download_and_serialization() {
+        let active: ActiveMap = Arc::new(Mutex::new(HashMap::new()));
+        assert!(!cancel_active_download(&active, "missing:1"));
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let item = ActiveDownload {
+            key: "-1001:42".into(),
+            task_id: "-1001:42".into(),
+            chat_id: -1001,
+            chat_title: "Demo".into(),
+            message_id: 42,
+            filename: "video.mp4".into(),
+            target_path: "/downloads/video.mp4".into(),
+            received_bytes: 100,
+            total_bytes: 1000,
+            speed_bps: 50.0,
+            percent: 10.0,
+            eta_seconds: Some(18.0),
+            started_at: 1.0,
+            updated_at: 2.0,
+            cancel_flag: Arc::clone(&flag),
+        };
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(json["key"], "-1001:42");
+        assert_eq!(json["task_id"], "-1001:42");
+        assert!(json.get("cancel_flag").is_none());
+
+        active.lock().unwrap().insert("-1001:42".into(), item);
+        assert!(cancel_active_download(&active, "-1001:42"));
+        assert!(flag.load(Ordering::Relaxed));
+    }
 }

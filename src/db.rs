@@ -514,6 +514,47 @@ impl StateStore {
         Some(rec)
     }
 
+    pub fn list_done_file_paths(&self) -> Vec<(i64, String)> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, file_path
+             FROM downloads
+             WHERE status = 'done' AND file_path IS NOT NULL AND file_path != ''",
+        ) && let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        {
+            out.extend(rows.flatten());
+        }
+        out
+    }
+
+    pub fn delete_downloads_by_ids(&self, ids: &[i64]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let Ok(mut conn) = self.conn.lock() else {
+            return 0;
+        };
+        let Ok(tx) = conn.transaction() else {
+            return 0;
+        };
+        let mut deleted = 0usize;
+        {
+            let Ok(mut stmt) = tx.prepare("DELETE FROM downloads WHERE id = ?1") else {
+                return 0;
+            };
+            for &id in ids {
+                if let Ok(n) = stmt.execute(params![id]) {
+                    deleted += n;
+                }
+            }
+        }
+        if tx.commit().is_ok() { deleted } else { 0 }
+    }
+
     pub fn list_recorded_chats(&self) -> Vec<RecordedChat> {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
@@ -609,4 +650,40 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         updated_at: row.get(10)?,
         file_exists,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_list_done_file_paths_and_delete_by_ids() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite3")).unwrap();
+
+        let p1 = tmp.path().join("a.mp4");
+        let p2 = tmp.path().join("b.mp4");
+        let p3 = tmp.path().join("c.mp4");
+        store.mark_done(1, 10, Some("m1"), "ChatA", &p1, 100);
+        store.mark_done(1, 11, Some("m2"), "ChatA", &p2, 200);
+        store.mark_done(1, 12, Some("m3"), "ChatA", Path::new(""), 50);
+        store.mark_failed(1, 13, Some("m4"), "ChatA", Some(&p3), 300, "err");
+        store.mark_skipped(1, 14, Some("m5"), "ChatA", "keyword filter", 10);
+
+        let done_paths = store.list_done_file_paths();
+        assert_eq!(done_paths.len(), 2);
+        let paths: Vec<&str> = done_paths.iter().map(|(_, p)| p.as_str()).collect();
+        assert!(paths.contains(&p1.to_str().unwrap()));
+        assert!(paths.contains(&p2.to_str().unwrap()));
+
+        assert_eq!(store.delete_downloads_by_ids(&[]), 0);
+        let first_id = done_paths[0].0;
+        let removed = store.delete_downloads_by_ids(&[first_id, 999999]);
+        assert_eq!(removed, 1);
+
+        let remaining = store.list_done_file_paths();
+        assert_eq!(remaining.len(), 1);
+        assert_ne!(remaining[0].0, first_id);
+    }
 }

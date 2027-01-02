@@ -19,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without the leading v, for example 0.2.3"
+        description: "Release version without the leading v, for example 0.2.4"
         required: true
-        default: "0.2.3"
+        default: "0.2.4"
       prerelease:
         description: "Mark this release as a prerelease"
         required: true

@@ -93,6 +93,14 @@
             <div class="ma-track"><div id="ma-disk-fill" class="ma-fill" style="width:0%"></div></div>
           </div>
 
+          <div class="ma-mem-row">
+            <div class="ma-mem-left">
+              <span id="ma-mem-pill" class="ma-mem-pill tabular">RSS -</span>
+              <span id="ma-mem-peak" class="ma-muted ma-xs tabular"></span>
+            </div>
+            <button id="ma-gc-btn" type="button" class="ma-btn ma-btn-secondary ma-btn-xs">释放内存</button>
+          </div>
+
           <div class="ma-action-pair">
             <button id="ma-listener-btn" class="ma-btn ma-btn-primary">启动监听</button>
             <button id="ma-open-backfill-btn" class="ma-btn ma-btn-secondary">历史补抓</button>
@@ -127,7 +135,10 @@
         <!-- Active Downloads -->
         <div class="ma-card">
           <div class="ma-card-head">
-            <h3>实时下载队列</h3>
+            <div class="ma-row">
+              <h3>实时下载队列</h3>
+              <span id="ma-limit-badge" class="ma-badge warning tabular hidden">限速</span>
+            </div>
             <span id="ma-active-badge" class="ma-badge muted">0</span>
           </div>
           <div id="ma-active-list" class="ma-list"></div>

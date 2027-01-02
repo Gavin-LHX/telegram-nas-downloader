@@ -102,6 +102,9 @@ const BOT_COMMANDS: &[(&str, &str)] = &[
     ("resume", "恢复实时监听"),
     ("retry", "批量重试全部失败任务"),
     ("recent", "查看最近下载记录"),
+    ("mem", "查看内存占用并触发缓存回收"),
+    ("cleanup", "清理失效记录与临时残留文件"),
+    ("speed", "查看或设置下载限速 (MB/s，0 为不限速)"),
     ("id", "查看你的 Telegram User ID"),
 ];
 
@@ -267,9 +270,11 @@ impl TelegramBotController {
             let session = Arc::new(
                 RusqliteSession::open(&bot_cfg.session).map_err(|e| format!("Bot session error: {e}"))?,
             );
-            let mut params = ConnectionParams::default();
-            params.proxy_url = proxy_bridge.effective_socks5_url.clone();
-            params.updates_channel_capacity = NonZeroUsize::new(32).unwrap();
+            let params = ConnectionParams {
+                proxy_url: proxy_bridge.effective_socks5_url.clone(),
+                updates_channel_capacity: NonZeroUsize::new(32).unwrap(),
+                ..Default::default()
+            };
 
             let pool = SenderPool::with_configuration(Arc::clone(&session), cfg.telegram.api_id, params);
             let pool_handle = pool.handle.thin.clone();
@@ -1015,6 +1020,82 @@ async fn dispatch_command(
                 .reply(InputMessage::new().html(format_recent_message(service)))
                 .await;
         }
+        "/mem" => {
+            let gc = service.trigger_memory_gc().await;
+            let _ = msg
+                .reply(InputMessage::new().html(format_memory_gc_message(&gc)))
+                .await;
+        }
+        "/cleanup" => {
+            let res = service.cleanup_orphans_and_tmp().await;
+            let removed_records = res
+                .get("removed_records")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let removed_tmp = res
+                .get("removed_tmp_files")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let freed_bytes = res
+                .get("freed_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let freed_mb = freed_bytes as f64 / 1024.0 / 1024.0;
+            let text = format!(
+                "🧹 <b>残留清理完成</b>\n失效数据库记录：<b>{removed_records}</b> 条\n临时残留文件：<b>{removed_tmp}</b> 个\n释放空间：<b>{freed_mb:.2} MB</b>（{}）",
+                format_bytes(freed_bytes)
+            );
+            let _ = msg.reply(InputMessage::new().html(text)).await;
+        }
+        "/speed" => {
+            let Some(raw) = arg else {
+                let current = service.config().download.speed_limit_mbps;
+                let status_text = if current > 0.0 {
+                    format!("<b>{current:.2} MB/s</b>")
+                } else {
+                    "<b>不限速</b>".to_string()
+                };
+                let _ = msg
+                    .reply(InputMessage::new().html(format!(
+                        "⚡ 当前下载限速：{status_text}\n用法：<code>/speed 5</code>（设为 5 MB/s）或 <code>/speed 0</code>（取消限速）"
+                    )))
+                    .await;
+                return;
+            };
+            match raw.parse::<f64>() {
+                Ok(mbps) if mbps.is_finite() && mbps >= 0.0 => {
+                    match service.set_speed_limit(mbps).await {
+                        Ok(res) => {
+                            let applied = res
+                                .get("speed_limit_mbps")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(mbps);
+                            let body = if applied > 0.0 {
+                                format!("⚡ 下载限速已更新为 <b>{applied:.2} MB/s</b>，已保存配置。")
+                            } else {
+                                "⚡ 已取消下载限速（不限速），已保存配置。".to_string()
+                            };
+                            let _ = msg.reply(InputMessage::new().html(body)).await;
+                        }
+                        Err(e) => {
+                            let _ = msg
+                                .reply(InputMessage::new().html(format!(
+                                    "⚠️ 更新下载限速失败：{}",
+                                    escape_html(&e.message)
+                                )))
+                                .await;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = msg
+                        .reply(InputMessage::new().html(
+                            "用法：<code>/speed 5</code>（单位 MB/s，非负数字；<code>/speed 0</code> 表示不限速）",
+                        ))
+                        .await;
+                }
+            }
+        }
         _ => {
             let _ = msg
                 .reply("未识别的命令，发送 /start 查看可用指令与控制面板。")
@@ -1204,8 +1285,36 @@ fn format_welcome_message(service: &DownloaderService) -> String {
         ""
     };
     format!(
-        "🤖 <b>Telegram NAS Downloader (Rust)</b>\n\n当前监听状态：{listener_label}（{chats} 个频道）\n活跃下载：{active} 个\n\n<b>常用操作：</b>\n• <code>/status</code> 查看实时进度与 NAS 剩余空间\n• <code>/backfill 500</code> 补抓最近 500 条历史消息\n• <code>/pause</code> / <code>/resume</code> 暂停或恢复监听\n• <code>/retry</code> 重试全部失败任务 · <code>/recent</code> 最近记录{direct_tip}"
+        "🤖 <b>Telegram NAS Downloader (Rust)</b>\n\n当前监听状态：{listener_label}（{chats} 个频道）\n活跃下载：{active} 个\n\n<b>常用操作：</b>\n• <code>/status</code> 查看实时进度与 NAS 剩余空间\n• <code>/backfill 500</code> 补抓最近 500 条历史消息\n• <code>/pause</code> / <code>/resume</code> 暂停或恢复监听\n• <code>/retry</code> 重试全部失败任务 · <code>/recent</code> 最近记录\n• <code>/mem</code> 查看进程内存（RSS/HWM/Anon）并回收缓存\n• <code>/cleanup</code> 清理失效记录与临时残留文件\n• <code>/speed [MB/s]</code> 查看或设置下载限速（0 为不限速）{direct_tip}"
     )
+}
+
+fn format_memory_gc_message(gc: &Value) -> String {
+    let mb = |obj: &Value, key: &str| -> String {
+        obj.get(key)
+            .and_then(|v| v.as_u64())
+            .map(|b| format!("{:.1} MB", b as f64 / 1024.0 / 1024.0))
+            .unwrap_or_else(|| "-".into())
+    };
+    let before = gc.get("before").filter(|v| v.is_object());
+    let after = gc.get("after").filter(|v| v.is_object());
+    match (before, after) {
+        (Some(b), Some(a)) => format!(
+            "🧠 <b>内存状态与回收完成</b>\nRSS：<b>{}</b>（回收前 {}）\n私有堆 Anon：<b>{}</b>（回收前 {}）\n峰值 HWM：<b>{}</b>",
+            mb(a, "rss_bytes"),
+            mb(b, "rss_bytes"),
+            mb(a, "anon_bytes"),
+            mb(b, "anon_bytes"),
+            mb(a, "hwm_bytes")
+        ),
+        (_, Some(a)) => format!(
+            "🧠 <b>内存状态与回收完成</b>\nRSS：<b>{}</b>\n私有堆 Anon：<b>{}</b>\n峰值 HWM：<b>{}</b>",
+            mb(a, "rss_bytes"),
+            mb(a, "anon_bytes"),
+            mb(a, "hwm_bytes")
+        ),
+        _ => "🧠 已执行内存回收与 SQLite 缓存收缩（当前系统不支持读取 /proc 内存指标）。".into(),
+    }
 }
 
 fn format_status_message(service: &DownloaderService) -> String {

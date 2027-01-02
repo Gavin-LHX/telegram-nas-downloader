@@ -73,6 +73,19 @@
     return `${formatBytes(val)}/s`;
   }
 
+  function formatMb(bytes) {
+    const val = Number(bytes);
+    if (!Number.isFinite(val) || val < 0) return "-";
+    return `${(val / 1048576).toFixed(1)} MB`;
+  }
+
+  function parseCommaKeywords(raw) {
+    return String(raw || "")
+      .split(/[,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
   function formatEta(seconds) {
     if (seconds == null || !Number.isFinite(seconds)) return "--";
     const s = Math.max(0, Math.round(seconds));
@@ -339,11 +352,12 @@
   function renderAllFromOverview() {
     if (!state.overview) return;
     const status = state.overview.status;
-    $("app-version").textContent = `v${status.version || "0.1.0"}`;
+    $("app-version").textContent = `v${status.version || "0.2.4"}`;
     renderTopbarStatus();
     renderNavBadges();
     renderSetupBanner();
     renderDashboardKpis();
+    renderMemoryCard();
     renderBackfillCard();
     renderActiveDownloads();
     renderChatBreakdown();
@@ -465,17 +479,50 @@
     $("kpi-failed-count").textContent = String(counts.failed || 0);
     $("kpi-dup-skip").textContent = `去重 ${counts.duplicate || 0} · 跳过 ${counts.skipped || 0}`;
 
+    const lowSpace = Boolean(st.disk_low_space);
+    const minFreeGb = Number(st.min_free_gb || 0);
+    const diskCard = $("kpi-disk-card");
+    const lowBadge = $("kpi-disk-low-badge");
+    if (diskCard) diskCard.classList.toggle("disk-low-warning", lowSpace);
+    if (lowBadge) lowBadge.classList.toggle("hidden", !lowSpace);
+
     if (disk && disk.total_bytes > 0) {
       $("kpi-disk-free").textContent = formatBytes(disk.free_bytes);
       const bar = $("kpi-disk-bar");
       bar.style.width = `${Math.min(100, disk.used_percent)}%`;
       bar.classList.remove("warn", "danger");
-      if (disk.used_percent >= 90) bar.classList.add("danger");
+      if (lowSpace || disk.used_percent >= 90) bar.classList.add("danger");
       else if (disk.used_percent >= 75) bar.classList.add("warn");
-      $("kpi-disk-detail").textContent = `已用 ${formatBytes(disk.used_bytes)} / ${formatBytes(disk.total_bytes)} (${disk.used_percent}%)`;
+      const lowSuffix = lowSpace
+        ? minFreeGb > 0
+          ? ` · 低于保留阈值 ${minFreeGb} GB`
+          : " · 空间不足"
+        : "";
+      $("kpi-disk-detail").textContent = `已用 ${formatBytes(disk.used_bytes)} / ${formatBytes(disk.total_bytes)} (${disk.used_percent}%)${lowSuffix}`;
     } else {
       $("kpi-disk-free").textContent = "未知";
       $("kpi-disk-detail").textContent = disk?.path || "-";
+    }
+  }
+
+  function renderMemoryCard() {
+    const mem = state.overview && state.overview.status && state.overview.status.memory;
+    const badge = $("mem-status-badge");
+    const hint = $("mem-hint");
+    if (mem) {
+      $("mem-rss").textContent = formatMb(mem.rss_bytes);
+      $("mem-anon").textContent = formatMb(mem.anon_bytes);
+      $("mem-hwm").textContent = formatMb(mem.hwm_bytes);
+      badge.textContent = `RSS ${formatMb(mem.rss_bytes)}`;
+      badge.className = "badge info tabular";
+      hint.textContent = "低内存 NAS 模式 · 可手动回收缓存或清理缺失记录与残留临时文件";
+    } else {
+      $("mem-rss").textContent = "-";
+      $("mem-anon").textContent = "-";
+      $("mem-hwm").textContent = "-";
+      badge.textContent = "暂不支持采样";
+      badge.className = "badge muted tabular";
+      hint.textContent = "当前运行环境未提供 /proc 内存统计，仍可手动回收缓存与清理残留";
     }
   }
 
@@ -524,6 +571,21 @@
     const st = state.overview.status;
     const active = st.active_downloads || [];
     $("active-count-badge").textContent = `${active.length} 个任务`;
+
+    const totalSpeed = Number(st.total_speed_bps || 0);
+    const speedBadge = $("active-speed-badge");
+    speedBadge.textContent = `总速度 ${formatSpeed(totalSpeed)}`;
+    speedBadge.classList.toggle("hidden", active.length === 0 && totalSpeed <= 0);
+
+    const limitMbps = Number(st.speed_limit_mbps || 0);
+    const limitBadge = $("active-limit-badge");
+    if (limitMbps > 0) {
+      limitBadge.textContent = `限速 ${limitMbps} MB/s`;
+      limitBadge.classList.remove("hidden");
+    } else {
+      limitBadge.classList.add("hidden");
+    }
+
     const list = $("active-downloads-list");
 
     if (active.length === 0) {
@@ -540,22 +602,28 @@
     }
 
     list.innerHTML = active
-      .map(
-        (item) => `
+      .map((item) => {
+        const taskId = item.task_id || item.key || `${item.chat_id}:${item.message_id}`;
+        const rawPct = Number(item.percent || 0);
+        const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+        return `
       <div class="active-item">
         <div class="active-item-top">
           <div class="active-name" title="${escapeHtml(item.target_path)}">${escapeHtml(item.filename)}</div>
-          <span class="badge info">${escapeHtml(item.chat_title)} #${item.message_id}</span>
+          <div class="active-item-right">
+            <span class="badge info">${escapeHtml(item.chat_title)} #${escapeHtml(item.message_id)}</span>
+            <button type="button" class="btn btn-danger btn-xs active-cancel-btn" data-task-id="${escapeHtml(taskId)}" title="取消该下载任务">取消</button>
+          </div>
         </div>
         <div class="progress-track">
-          <div class="progress-fill" style="width:${item.percent}%"></div>
+          <div class="progress-fill" style="width:${pct}%"></div>
         </div>
         <div class="active-meta">
-          <span>${formatBytes(item.received_bytes)} / ${item.total_bytes ? formatBytes(item.total_bytes) : "未知大小"} (${item.percent}%)</span>
+          <span>${formatBytes(item.received_bytes)} / ${item.total_bytes ? formatBytes(item.total_bytes) : "未知大小"} (${pct}%)</span>
           <span>${formatSpeed(item.speed_bps)} · ETA ${formatEta(item.eta_seconds)}</span>
         </div>
-      </div>`
-      )
+      </div>`;
+      })
       .join("");
   }
 
@@ -1076,12 +1144,17 @@
     $("cfg-history-limit").value = cfg.download.history_limit ?? 200;
     $("cfg-min-mb").value = cfg.download.min_bytes ? Number((cfg.download.min_bytes / 1048576).toFixed(2)) : 0;
     $("cfg-max-mb").value = cfg.download.max_bytes ? Number((cfg.download.max_bytes / 1048576).toFixed(2)) : 0;
+    $("cfg-speed-limit").value = cfg.download.speed_limit_mbps ?? 0;
+    $("cfg-min-free-gb").value = cfg.download.min_free_gb ?? 0;
     $("cfg-layout").value = cfg.download.layout || "";
     updateLayoutPreview();
     $("cfg-extensions").value = (cfg.download.video_extensions || []).join(", ");
+    $("cfg-include-keywords").value = (cfg.download.include_keywords || []).join(", ");
+    $("cfg-exclude-keywords").value = (cfg.download.exclude_keywords || []).join(", ");
     $("cfg-scan-on-start").checked = Boolean(cfg.download.scan_on_start);
     $("cfg-dedupe").checked = Boolean(cfg.download.dedupe_by_media);
     $("cfg-overwrite").checked = Boolean(cfg.download.overwrite);
+    $("cfg-generate-nfo").checked = Boolean(cfg.download.generate_nfo);
 
     $("cfg-proxy-url").value = cfg.network.proxy_url || "";
     $("cfg-proxy-rdns").checked = Boolean(cfg.network.proxy_rdns);
@@ -1127,6 +1200,39 @@
     $("cfg-bot-notify-fail").checked = bot.notify_on_failure !== false;
     $("cfg-bot-notify-bf").checked = bot.notify_on_backfill !== false;
     renderBotSettingsBadge();
+    populatePostprocessForm(cfg);
+  }
+
+  function populatePostprocessForm(cfg) {
+    const pp = (cfg && cfg.postprocess) || {};
+    $("cfg-emby-url").value = pp.emby_url || "";
+    $("cfg-emby-api-key").value = "";
+    if (pp.emby_api_key_from_env) {
+      $("cfg-emby-key-status").textContent = "（由环境变量 EMBY_API_KEY 控制）";
+    } else if (pp.emby_api_key_set) {
+      $("cfg-emby-key-status").textContent = "（已配置，留空保持不变）";
+    } else {
+      $("cfg-emby-key-status").textContent = "（未配置）";
+    }
+    $("cfg-emby-clear-key").checked = false;
+    $("cfg-emby-clear-key-wrap").classList.toggle("hidden", !pp.emby_api_key_set || Boolean(pp.emby_api_key_from_env));
+    $("cfg-webhook-url").value = pp.webhook_url || "";
+    $("postprocess-test-result").classList.add("hidden");
+  }
+
+  function buildPostprocessPayload() {
+    const clearKey = $("cfg-emby-clear-key").checked;
+    const apiKey = $("cfg-emby-api-key").value.trim();
+    const payload = {
+      emby_url: $("cfg-emby-url").value.trim(),
+      webhook_url: $("cfg-webhook-url").value.trim(),
+    };
+    if (clearKey) {
+      payload.clear_emby_api_key = true;
+    } else if (apiKey) {
+      payload.emby_api_key = apiKey;
+    }
+    return payload;
   }
 
   function renderBotSettingsBadge() {
@@ -1351,6 +1457,104 @@
         await loadOverview();
       } catch (err) {
         toast(err.message, "error");
+      }
+    });
+
+    $("dash-gc-btn").addEventListener("click", async () => {
+      const btn = $("dash-gc-btn");
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = "释放中...";
+      try {
+        const res = await api("/api/system/gc", { method: "POST" });
+        if (res.before && res.after) {
+          const diffMb = (Number(res.before.rss_bytes || 0) - Number(res.after.rss_bytes || 0)) / 1048576;
+          const delta = diffMb > 0.05 ? `（释放 ${diffMb.toFixed(1)} MB）` : "";
+          toast(`内存回收完成：RSS ${formatMb(res.before.rss_bytes)} → ${formatMb(res.after.rss_bytes)}${delta}`, "success");
+        } else {
+          toast("已执行内存缓存回收", "success");
+        }
+        await loadOverview();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+
+    $("dash-cleanup-btn").addEventListener("click", async () => {
+      const btn = $("dash-cleanup-btn");
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = "清理中...";
+      try {
+        const res = await api("/api/downloads/cleanup", { method: "POST" });
+        const freedMb = (Number(res.freed_bytes || 0) / 1048576).toFixed(2);
+        toast(
+          `清理完成：移除 ${res.removed_records || 0} 条失效记录、${res.removed_tmp_files || 0} 个残留临时文件，释放 ${freedMb} MB`,
+          "success"
+        );
+        await loadOverview();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+
+    $("dash-link-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = $("dash-link-input").value.trim();
+      if (!text) {
+        toast("请先粘贴至少一条 t.me 消息链接", "warning");
+        return;
+      }
+      const btn = $("dash-link-submit");
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = "处理中...";
+      try {
+        const res = await api("/api/downloads/from-link", { method: "POST", body: { text } });
+        $("dash-link-input").value = "";
+        const items = res.items || [];
+        const okCount = items.filter((x) => x.outcome === "done").length;
+        const failCount = items.filter((x) => x.outcome === "failed").length;
+        if (items.length === 1) {
+          toast(`链接处理完成：${items[0].detail || items[0].outcome}`, okCount > 0 ? "success" : failCount > 0 ? "warning" : "info");
+        } else if (items.length > 1) {
+          toast(
+            `已处理 ${items.length} 条链接（成功 ${okCount}${failCount > 0 ? `，失败 ${failCount}` : ""}）`,
+            okCount > 0 ? "success" : "info"
+          );
+        } else {
+          toast(res.message || "已提交下载任务", "success");
+        }
+        await loadOverview();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+
+    $("active-downloads-list").addEventListener("click", async (e) => {
+      const cancelBtn = e.target.closest(".active-cancel-btn");
+      if (!cancelBtn) return;
+      const taskId = cancelBtn.dataset.taskId;
+      if (!taskId) return;
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "取消中...";
+      try {
+        await api(`/api/downloads/active/${encodeURIComponent(taskId)}/cancel`, { method: "POST" });
+        toast("已发送取消下载请求", "info");
+        await loadOverview();
+      } catch (err) {
+        toast(err.message, "error");
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "取消";
       }
     });
 
@@ -1859,12 +2063,18 @@
             history_limit: Number($("cfg-history-limit").value || 0),
             min_bytes: Math.round(Math.max(0, minMb) * 1048576),
             max_bytes: Math.round(Math.max(0, maxMb) * 1048576),
+            speed_limit_mbps: Math.max(0, Number($("cfg-speed-limit").value || 0)),
+            min_free_gb: Math.max(0, Number($("cfg-min-free-gb").value || 0)),
             layout: $("cfg-layout").value.trim(),
             video_extensions: exts,
+            include_keywords: parseCommaKeywords($("cfg-include-keywords").value),
+            exclude_keywords: parseCommaKeywords($("cfg-exclude-keywords").value),
             scan_on_start: $("cfg-scan-on-start").checked,
             dedupe_by_media: $("cfg-dedupe").checked,
             overwrite: $("cfg-overwrite").checked,
+            generate_nfo: $("cfg-generate-nfo").checked,
           },
+          postprocess: buildPostprocessPayload(),
           state: {
             db: $("cfg-db").value.trim(),
           },
@@ -1966,6 +2176,85 @@
         await loadOverview();
         renderBotSettingsBadge();
       } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Emby / Jellyfin & Webhook postprocess
+    $("cfg-emby-api-key").addEventListener("input", () => {
+      if ($("cfg-emby-api-key").value.trim()) {
+        $("cfg-emby-clear-key").checked = false;
+      }
+    });
+
+    $("cfg-pp-save-btn").addEventListener("click", async () => {
+      const btn = $("cfg-pp-save-btn");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/config", {
+          method: "PUT",
+          body: { postprocess: buildPostprocessPayload() },
+        });
+        state.config = res.config;
+        populatePostprocessForm(res.config);
+        toast("Emby / Webhook 联动配置已保存", "success");
+        await loadOverview();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("cfg-test-emby-btn").addEventListener("click", async () => {
+      const btn = $("cfg-test-emby-btn");
+      const box = $("postprocess-test-result");
+      btn.disabled = true;
+      box.className = "inline-alert info span-2";
+      box.textContent = "正在测试 Emby / Jellyfin 媒体库刷新...";
+      try {
+        const res = await api("/api/postprocess/test-emby", {
+          method: "POST",
+          body: {
+            emby_url: $("cfg-emby-url").value.trim(),
+            emby_api_key: $("cfg-emby-api-key").value.trim(),
+          },
+        });
+        const msg = res.message || "Emby / Jellyfin 媒体库刷新触发成功";
+        box.className = "inline-alert success span-2";
+        box.textContent = msg;
+        toast(msg, "success");
+      } catch (err) {
+        box.className = "inline-alert error span-2";
+        box.textContent = err.message;
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("cfg-test-webhook-btn").addEventListener("click", async () => {
+      const btn = $("cfg-test-webhook-btn");
+      const box = $("postprocess-test-result");
+      btn.disabled = true;
+      box.className = "inline-alert info span-2";
+      box.textContent = "正在发送测试 Webhook 请求...";
+      try {
+        const res = await api("/api/postprocess/test-webhook", {
+          method: "POST",
+          body: {
+            webhook_url: $("cfg-webhook-url").value.trim(),
+          },
+        });
+        const msg = res.message || "Webhook 测试推送成功";
+        box.className = "inline-alert success span-2";
+        box.textContent = msg;
+        toast(msg, "success");
+      } catch (err) {
+        box.className = "inline-alert error span-2";
+        box.textContent = err.message;
         toast(err.message, "error");
       } finally {
         btn.disabled = false;

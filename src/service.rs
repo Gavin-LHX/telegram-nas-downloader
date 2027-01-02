@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use grammers_client::client::{LoginToken, PasswordToken};
@@ -30,19 +30,21 @@ use crate::bot::{
     TelegramBotController, TelegramMessageRef, TelegramPeerTarget, parse_telegram_message_links,
 };
 use crate::config::{
-    AppConfig, ChatTarget, DEFAULT_VIDEO_EXTENSIONS, is_bot_token_from_env, is_env_placeholder,
-    is_web_password_from_env, load_config, load_raw_config_yaml, normalize_chat_targets,
-    parse_i64_list_str, save_raw_config_yaml, validate_layout,
+    AppConfig, ChatTarget, DEFAULT_VIDEO_EXTENSIONS, is_bot_token_from_env,
+    is_emby_api_key_from_env, is_env_placeholder, is_web_password_from_env, load_config,
+    load_raw_config_yaml, normalize_chat_targets, parse_i64_list_str, parse_keywords_str,
+    save_raw_config_yaml, validate_layout,
 };
 use crate::db::StateStore;
 use crate::downloader::{
-    ActiveDownload, ActiveMap, DownloadEventSink, DownloadOutcome, download_message,
+    self, ActiveDownload, ActiveMap, DownloadEventSink, DownloadOutcome, download_message,
     is_video_message, unix_now_f64,
 };
 use crate::events::{EventHub, LogRingBuffer};
 use crate::network::{
     ProxyBridge, ProxyTestResult, parse_proxy_url, redact_proxy_url, test_proxy_connectivity,
 };
+use crate::postprocess::{send_webhook, trigger_emby_refresh};
 use crate::session::RusqliteSession;
 use crate::xray::{XrayStatus, build_vless_outbound, read_xray_status, write_xray_config};
 
@@ -469,6 +471,17 @@ impl DownloaderService {
         }
     }
 
+    pub async fn trigger_memory_gc(&self) -> Value {
+        let before = read_process_memory();
+        self.run_memory_hygiene(true).await;
+        let after = read_process_memory();
+        json!({
+            "ok": true,
+            "before": before,
+            "after": after,
+        })
+    }
+
     pub async fn shutdown(self: &Arc<Self>) {
         info!("Shutting down Telegram NAS Downloader.");
         if let Ok(mut guard) = self.hygiene_task.lock()
@@ -542,9 +555,11 @@ impl DownloaderService {
                 RusqliteSession::open(&cfg.telegram.session)
                     .map_err(|e| format!("Failed to open Telegram session: {e}"))?,
             );
-            let mut params = ConnectionParams::default();
-            params.proxy_url = proxy_bridge.effective_socks5_url.clone();
-            params.updates_channel_capacity = NonZeroUsize::new(32).unwrap();
+            let params = ConnectionParams {
+                proxy_url: proxy_bridge.effective_socks5_url.clone(),
+                updates_channel_capacity: NonZeroUsize::new(32).unwrap(),
+                ..Default::default()
+            };
 
             let pool = SenderPool::with_configuration(
                 Arc::clone(&session),
@@ -1197,7 +1212,7 @@ impl DownloaderService {
                 Ok(serde_json::to_value(qr).unwrap())
             }
             tl::enums::auth::LoginToken::MigrateTo(mig) => {
-                let _ = self.import_qr_token(&client, mig.dc_id, mig.token).await?;
+                self.import_qr_token(&client, mig.dc_id, mig.token).await?;
                 self.connect_telegram(self.should_auto_start()).await;
                 Ok(json!({ "status": "authorized", "me": self.meta.read().unwrap().me }))
             }
@@ -2023,6 +2038,184 @@ impl DownloaderService {
         Ok(pid.to_ambient_ref())
     }
 
+    pub fn cancel_active_download(&self, task_id: &str) -> Result<Value, ServiceError> {
+        let cleaned = task_id.trim();
+        if cleaned.is_empty() || !downloader::cancel_active_download(&self.active_downloads, cleaned)
+        {
+            return Err(ServiceError::new(
+                404,
+                format!("未找到活跃下载任务：{task_id}"),
+            ));
+        }
+        info!("Requested cancellation for active download task: {}", cleaned);
+        Ok(json!({
+            "ok": true,
+            "task_id": cleaned,
+        }))
+    }
+
+    pub async fn cleanup_orphans_and_tmp(&self) -> Value {
+        let cfg = self.config();
+        let store = self.store();
+        let (has_active, active_prefixes, active_targets) = {
+            let guard = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let has_active = !guard.is_empty();
+            let mut prefixes = Vec::with_capacity(guard.len());
+            let mut targets = HashSet::with_capacity(guard.len());
+            for dl in guard.values() {
+                prefixes.push(format!("{}_{}_", dl.chat_id, dl.message_id));
+                targets.insert(dl.target_path.clone());
+            }
+            (has_active, prefixes, targets)
+        };
+
+        let tmp_dir = cfg.download.tmp_dir.clone();
+        let store_for_task = Arc::clone(&store);
+        let (removed_records, removed_tmp_files, freed_bytes) =
+            tokio::task::spawn_blocking(move || {
+                let done_paths = store_for_task.list_done_file_paths();
+                let orphan_ids: Vec<i64> = done_paths
+                    .into_iter()
+                    .filter_map(|(id, path)| {
+                        if !Path::new(&path).exists() {
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let removed_records = store_for_task.delete_downloads_by_ids(&orphan_ids);
+
+                let mut removed_tmp_files = 0usize;
+                let mut freed_bytes = 0u64;
+                let now = SystemTime::now();
+
+                if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        let path_str = path.to_string_lossy();
+                        if active_targets.contains(path_str.as_ref()) {
+                            continue;
+                        }
+                        let fname = entry.file_name().to_string_lossy().into_owned();
+                        if active_prefixes.iter().any(|p| fname.starts_with(p)) {
+                            continue;
+                        }
+                        if has_active && fname.ends_with(".part") {
+                            let is_recent = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| now.duration_since(t).ok())
+                                .map(|age| age < Duration::from_secs(120))
+                                .unwrap_or(true);
+                            if is_recent {
+                                continue;
+                            }
+                        }
+                        let len = meta.len();
+                        if std::fs::remove_file(&path).is_ok() {
+                            removed_tmp_files += 1;
+                            freed_bytes = freed_bytes.saturating_add(len);
+                        }
+                    }
+                }
+
+                (removed_records, removed_tmp_files, freed_bytes)
+            })
+            .await
+            .unwrap_or((0, 0, 0));
+
+        if removed_records > 0 || removed_tmp_files > 0 {
+            info!(
+                "Cleanup finished: removed {} orphan DB record(s), {} tmp file(s), freed {} bytes.",
+                removed_records, removed_tmp_files, freed_bytes
+            );
+        }
+        self.hub.publish("stats", &store.get_stats());
+        json!({
+            "ok": true,
+            "removed_records": removed_records,
+            "removed_tmp_files": removed_tmp_files,
+            "freed_bytes": freed_bytes,
+        })
+    }
+
+    pub async fn test_emby_refresh(
+        &self,
+        emby_url_override: Option<&str>,
+        api_key_override: Option<&str>,
+    ) -> Result<Value, ServiceError> {
+        let cfg = self.config();
+        let url = emby_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cfg.postprocess
+                    .emby_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| ServiceError::bad_request("请先填写 Emby / Jellyfin 服务地址。"))?;
+        let api_key = api_key_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("••••"))
+            .or_else(|| {
+                cfg.postprocess
+                    .emby_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| ServiceError::bad_request("请先填写 Emby / Jellyfin API Key。"))?;
+        let msg = trigger_emby_refresh(url, api_key)
+            .await
+            .map_err(ServiceError::bad_request)?;
+        Ok(json!({
+            "ok": true,
+            "message": msg,
+        }))
+    }
+
+    pub async fn test_webhook(
+        &self,
+        webhook_url_override: Option<&str>,
+    ) -> Result<Value, ServiceError> {
+        let cfg = self.config();
+        let url = webhook_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cfg.postprocess
+                    .webhook_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| ServiceError::bad_request("请先填写 Webhook 地址。"))?;
+        let payload = json!({
+            "test": true,
+            "version": APP_VERSION,
+            "message": "Telegram NAS Downloader Webhook 连通性测试",
+        });
+        let msg = send_webhook(url, "test", &payload)
+            .await
+            .map_err(ServiceError::bad_request)?;
+        Ok(json!({
+            "ok": true,
+            "message": msg,
+        }))
+    }
+
     pub fn delete_download(
         &self,
         record_id: i64,
@@ -2137,6 +2330,7 @@ impl DownloaderService {
         let raw_state = raw.get("state");
         let raw_web = raw.get("web");
         let raw_bot = raw.get("bot");
+        let raw_pp = raw.get("postprocess");
 
         let api_hash_masked = if cfg.has_telegram_credentials() {
             mask_secret(&cfg.telegram.api_hash, 4)
@@ -2148,6 +2342,14 @@ impl DownloaderService {
         } else {
             String::new()
         };
+        let emby_api_key_set = cfg
+            .postprocess
+            .emby_api_key
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let emby_api_key_from_env = is_emby_api_key_from_env()
+            || is_env_placeholder(raw_pp.and_then(|v| v.get("emby_api_key")));
 
         let proxy_url = cfg.network.proxy_url.as_deref().unwrap_or("");
         let mut effective_users: Vec<i64> = self.effective_allowed_user_ids().into_iter().collect();
@@ -2185,6 +2387,11 @@ impl DownloaderService {
                 "max_bytes": cfg.download.max_bytes,
                 "layout": cfg.download.layout,
                 "video_extensions": cfg.download.video_extensions.iter().cloned().collect::<Vec<_>>(),
+                "speed_limit_mbps": cfg.download.speed_limit_mbps,
+                "min_free_gb": cfg.download.min_free_gb,
+                "include_keywords": cfg.download.include_keywords,
+                "exclude_keywords": cfg.download.exclude_keywords,
+                "generate_nfo": cfg.download.generate_nfo,
             },
             "state": {
                 "db": raw_str(raw_state, "db", &cfg.state.db.to_string_lossy()),
@@ -2214,19 +2421,23 @@ impl DownloaderService {
                 "notify_on_failure": cfg.bot.notify_on_failure,
                 "notify_on_backfill": cfg.bot.notify_on_backfill,
                 "allow_direct_downloads": cfg.bot.allow_direct_downloads,
+            },
+            "postprocess": {
+                "emby_url": cfg.postprocess.emby_url.clone().unwrap_or_default(),
+                "emby_api_key_set": emby_api_key_set,
+                "emby_api_key_from_env": emby_api_key_from_env,
+                "webhook_url": cfg.postprocess.webhook_url.clone().unwrap_or_default(),
             }
         })
     }
 
-    pub async fn update_config(
-        self: &Arc<Self>,
+    fn apply_config_patch(
+        old_cfg: &AppConfig,
+        raw: &mut YamlValue,
         payload: &Value,
-    ) -> Result<Value, ServiceError> {
-        let old_cfg = self.config();
-        let mut raw = load_raw_config_yaml(&self.config_path);
-
+    ) -> Result<(), ServiceError> {
         if let Some(tg_in) = payload.get("telegram").and_then(|v| v.as_object()) {
-            let sec = ensure_yaml_section(&mut raw, "telegram");
+            let sec = ensure_yaml_section(raw, "telegram");
             if let Some(val) = tg_in.get("api_id")
                 && !val.is_null()
             {
@@ -2254,7 +2465,7 @@ impl DownloaderService {
         }
 
         if let Some(net_in) = payload.get("network").and_then(|v| v.as_object()) {
-            let sec = ensure_yaml_section(&mut raw, "network");
+            let sec = ensure_yaml_section(raw, "network");
             if let Some(val) = net_in.get("proxy_url").and_then(|v| v.as_str()) {
                 let s = val.trim();
                 if !s.contains("***@") {
@@ -2270,7 +2481,7 @@ impl DownloaderService {
         }
 
         if let Some(dl_in) = payload.get("download").and_then(|v| v.as_object()) {
-            let sec = ensure_yaml_section(&mut raw, "download");
+            let sec = ensure_yaml_section(raw, "download");
             if let Some(s) = dl_in.get("destination").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                 sec.insert(YamlValue::String("destination".into()), YamlValue::String(s.into()));
             }
@@ -2334,6 +2545,46 @@ impl DownloaderService {
                     YamlValue::Sequence(exts.into_iter().map(YamlValue::String).collect()),
                 );
             }
+            if let Some(val) = dl_in.get("speed_limit_mbps")
+                && !val.is_null()
+            {
+                let v = value_to_f64(val)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .ok_or_else(|| ServiceError::bad_request("下载限速（speed_limit_mbps）必须为非负数字。"))?;
+                sec.insert(
+                    YamlValue::String("speed_limit_mbps".into()),
+                    YamlValue::from(v),
+                );
+            }
+            if let Some(val) = dl_in.get("min_free_gb")
+                && !val.is_null()
+            {
+                let v = value_to_f64(val)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .ok_or_else(|| ServiceError::bad_request("磁盘最低保留空间（min_free_gb）必须为非负数字。"))?;
+                sec.insert(YamlValue::String("min_free_gb".into()), YamlValue::from(v));
+            }
+            if let Some(kw) = dl_in.get("include_keywords")
+                && !kw.is_null()
+            {
+                let parsed = parse_keywords_json(kw);
+                sec.insert(
+                    YamlValue::String("include_keywords".into()),
+                    YamlValue::Sequence(parsed.into_iter().map(YamlValue::String).collect()),
+                );
+            }
+            if let Some(kw) = dl_in.get("exclude_keywords")
+                && !kw.is_null()
+            {
+                let parsed = parse_keywords_json(kw);
+                sec.insert(
+                    YamlValue::String("exclude_keywords".into()),
+                    YamlValue::Sequence(parsed.into_iter().map(YamlValue::String).collect()),
+                );
+            }
+            if let Some(b) = dl_in.get("generate_nfo").and_then(|v| v.as_bool()) {
+                sec.insert(YamlValue::String("generate_nfo".into()), YamlValue::Bool(b));
+            }
         }
 
         if let Some(s) = payload
@@ -2343,7 +2594,7 @@ impl DownloaderService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            ensure_yaml_section(&mut raw, "state")
+            ensure_yaml_section(raw, "state")
                 .insert(YamlValue::String("db".into()), YamlValue::String(s.into()));
         }
 
@@ -2357,12 +2608,12 @@ impl DownloaderService {
             if !matches!(lvl.as_str(), "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL") {
                 return Err(ServiceError::bad_request("日志级别无效。"));
             }
-            ensure_yaml_section(&mut raw, "logging")
+            ensure_yaml_section(raw, "logging")
                 .insert(YamlValue::String("level".into()), YamlValue::String(lvl));
         }
 
         if let Some(web_in) = payload.get("web").and_then(|v| v.as_object()) {
-            let sec = ensure_yaml_section(&mut raw, "web");
+            let sec = ensure_yaml_section(raw, "web");
             if let Some(h) = web_in.get("host").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                 sec.insert(YamlValue::String("host".into()), YamlValue::String(h.into()));
             }
@@ -2401,7 +2652,7 @@ impl DownloaderService {
         }
 
         if let Some(bot_in) = payload.get("bot").and_then(|v| v.as_object()) {
-            let sec = ensure_yaml_section(&mut raw, "bot");
+            let sec = ensure_yaml_section(raw, "bot");
             if let Some(b) = bot_in.get("enabled").and_then(|v| v.as_bool()) {
                 sec.insert(YamlValue::String("enabled".into()), YamlValue::Bool(b));
             }
@@ -2465,10 +2716,53 @@ impl DownloaderService {
             }
         }
 
-        // Write & validate with rollback on error
+        if let Some(pp_in) = payload.get("postprocess").and_then(|v| v.as_object()) {
+            let sec = ensure_yaml_section(raw, "postprocess");
+            if let Some(url) = pp_in.get("emby_url").and_then(|v| v.as_str()) {
+                sec.insert(
+                    YamlValue::String("emby_url".into()),
+                    YamlValue::String(url.trim().into()),
+                );
+            }
+            if pp_in
+                .get("clear_emby_api_key")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                if is_emby_api_key_from_env() {
+                    return Err(ServiceError::bad_request(
+                        "当前 Emby API Key 由环境变量 EMBY_API_KEY 控制。",
+                    ));
+                }
+                sec.remove("emby_api_key");
+            } else if let Some(key) = pp_in.get("emby_api_key").and_then(|v| v.as_str()) {
+                let s = key.trim();
+                if !s.is_empty() && !s.contains("••••") {
+                    sec.insert(
+                        YamlValue::String("emby_api_key".into()),
+                        YamlValue::String(s.into()),
+                    );
+                }
+            }
+            if let Some(url) = pp_in.get("webhook_url").and_then(|v| v.as_str()) {
+                sec.insert(
+                    YamlValue::String("webhook_url".into()),
+                    YamlValue::String(url.trim().into()),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    fn commit_raw_config_yaml(
+        &self,
+        old_cfg: &AppConfig,
+        raw: &YamlValue,
+    ) -> Result<AppConfig, ServiceError> {
         let backup = std::fs::read_to_string(&self.config_path).ok();
         let validation = (|| -> Result<AppConfig, String> {
-            save_raw_config_yaml(&self.config_path, &raw).map_err(|e| e.0)?;
+            save_raw_config_yaml(&self.config_path, raw).map_err(|e| e.0)?;
             let loaded = load_config(&self.config_path, true).map_err(|e| e.0)?;
             if let Some(ref p) = loaded.network.proxy_url {
                 parse_proxy_url(Some(p)).map_err(|e| e.0)?;
@@ -2500,6 +2794,17 @@ impl DownloaderService {
         }
         self.auth.set_password(new_cfg.web.password.clone());
         *self.config.write().unwrap() = new_cfg.clone();
+        Ok(new_cfg)
+    }
+
+    pub async fn update_config(
+        self: &Arc<Self>,
+        payload: &Value,
+    ) -> Result<Value, ServiceError> {
+        let old_cfg = self.config();
+        let mut raw = load_raw_config_yaml(&self.config_path);
+        Self::apply_config_patch(&old_cfg, &mut raw, payload)?;
+        let new_cfg = self.commit_raw_config_yaml(&old_cfg, &raw)?;
 
         let needs_reconnect = new_cfg.telegram != old_cfg.telegram || new_cfg.network != old_cfg.network;
         let needs_bot_restart = needs_reconnect
@@ -2525,6 +2830,34 @@ impl DownloaderService {
             "config": self.get_config_for_api(),
             "reconnected": needs_reconnect,
             "bot_restarted": needs_bot_restart,
+            "status": self.get_status_summary(),
+        }))
+    }
+
+    pub async fn set_speed_limit(&self, mbps: f64) -> Result<Value, ServiceError> {
+        if !mbps.is_finite() || mbps < 0.0 {
+            return Err(ServiceError::bad_request(
+                "下载限速必须为非负数字（0 表示不限速）。",
+            ));
+        }
+        let old_cfg = self.config();
+        let mut raw = load_raw_config_yaml(&self.config_path);
+        let patch = json!({
+            "download": {
+                "speed_limit_mbps": mbps,
+            }
+        });
+        Self::apply_config_patch(&old_cfg, &mut raw, &patch)?;
+        let new_cfg = self.commit_raw_config_yaml(&old_cfg, &raw)?;
+        info!(
+            "Updated download speed limit to {:.2} MB/s.",
+            new_cfg.download.speed_limit_mbps
+        );
+        self.publish_status();
+        Ok(json!({
+            "ok": true,
+            "speed_limit_mbps": new_cfg.download.speed_limit_mbps,
+            "config": self.get_config_for_api(),
             "status": self.get_status_summary(),
         }))
     }
@@ -2594,6 +2927,12 @@ impl DownloaderService {
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default();
         let total_speed: f64 = active.iter().map(|a| a.speed_bps).sum();
+        let disk = self.get_disk_usage();
+        let min_free_gb = cfg.download.min_free_gb;
+        let disk_low_space = min_free_gb > 0.0
+            && min_free_gb.is_finite()
+            && disk.error.is_none()
+            && (disk.free_bytes as f64) < (min_free_gb * 1024.0 * 1024.0 * 1024.0);
         let m = self.meta.read().unwrap();
 
         json!({
@@ -2611,6 +2950,9 @@ impl DownloaderService {
             "active_downloads": active,
             "active_count": active.len(),
             "total_speed_bps": (total_speed * 10.0).round() / 10.0,
+            "speed_limit_mbps": cfg.download.speed_limit_mbps,
+            "min_free_gb": min_free_gb,
+            "disk_low_space": disk_low_space,
             "backfill": m.backfill_state,
             "retry_failed": m.retry_failed_state,
             "proxy_redacted": redact_proxy_url(cfg.network.proxy_url.as_deref()),
@@ -2881,6 +3223,42 @@ fn value_to_trimmed_string(val: &Value) -> String {
         Value::Number(n) => n.to_string(),
         _ => String::new(),
     }
+}
+
+fn value_to_f64(val: &Value) -> Option<f64> {
+    match val {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(0.0)
+            } else {
+                trimmed.parse::<f64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_keywords_json(val: &Value) -> Vec<String> {
+    if let Some(s) = val.as_str() {
+        return parse_keywords_str(s);
+    }
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        } else if let Some(n) = item.as_number() {
+            out.push(n.to_string());
+        }
+    }
+    out
 }
 
 fn bump_outcome(

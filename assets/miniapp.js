@@ -59,6 +59,12 @@
     return v > 0 ? `${formatBytes(v)}/s` : "0 B/s";
   }
 
+  function formatMb(bytes) {
+    const v = Number(bytes);
+    if (!Number.isFinite(v) || v < 0) return "-";
+    return `${(v / 1048576).toFixed(1)} MB`;
+  }
+
   function toast(msg, tone = "info") {
     const el = document.createElement("div");
     el.className = `ma-toast ${tone}`;
@@ -319,11 +325,26 @@
 
     $("ma-speed-pill").textContent = formatSpeed(st.total_speed_bps || 0);
 
+    const lowSpace = Boolean(st.disk_low_space);
+    const diskFill = $("ma-disk-fill");
+    diskFill.classList.remove("warn", "danger");
     if (disk && disk.total_bytes > 0) {
-      $("ma-disk-text").textContent = `${formatBytes(disk.free_bytes)} / ${formatBytes(disk.total_bytes)}`;
-      $("ma-disk-fill").style.width = `${Math.min(100, disk.used_percent)}%`;
+      $("ma-disk-text").textContent = `${formatBytes(disk.free_bytes)} / ${formatBytes(disk.total_bytes)}${lowSpace ? " · 空间不足" : ""}`;
+      diskFill.style.width = `${Math.min(100, disk.used_percent)}%`;
+      if (lowSpace || disk.used_percent >= 90) diskFill.classList.add("danger");
+      else if (disk.used_percent >= 75) diskFill.classList.add("warn");
     } else {
       $("ma-disk-text").textContent = "-";
+    }
+
+    // Memory pill
+    const mem = st.memory;
+    if (mem) {
+      $("ma-mem-pill").textContent = `RSS ${formatMb(mem.rss_bytes)}`;
+      $("ma-mem-peak").textContent = mem.hwm_bytes ? `峰值 ${formatMb(mem.hwm_bytes)}` : "";
+    } else {
+      $("ma-mem-pill").textContent = "RSS --";
+      $("ma-mem-peak").textContent = "";
     }
 
     // Backfill card
@@ -342,22 +363,36 @@
     // Active downloads
     const active = st.active_downloads || [];
     $("ma-active-badge").textContent = `${active.length}`;
+    const limitMbps = Number(st.speed_limit_mbps || 0);
+    const limitBadge = $("ma-limit-badge");
+    if (limitMbps > 0) {
+      limitBadge.textContent = `限速 ${limitMbps} MB/s`;
+      limitBadge.classList.remove("hidden");
+    } else {
+      limitBadge.classList.add("hidden");
+    }
     const activeEl = $("ma-active-list");
     if (!active.length) {
       activeEl.innerHTML = `<div class="ma-empty">当前没有正在下载的视频</div>`;
     } else {
       activeEl.innerHTML = active
-        .map(
-          (it) => `
+        .map((it) => {
+          const taskId = it.task_id || it.key || `${it.chat_id}:${it.message_id}`;
+          const rawPct = Number(it.percent || 0);
+          const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+          return `
           <div class="ma-active-item">
-            <div class="ma-item-title">${escapeHtml(it.filename)}</div>
-            <div class="ma-track"><div class="ma-fill" style="width:${it.percent}%"></div></div>
+            <div class="ma-active-top">
+              <div class="ma-item-title">${escapeHtml(it.filename)}</div>
+              <button type="button" class="ma-btn ma-btn-danger ma-btn-xs ma-active-cancel" data-task-id="${escapeHtml(taskId)}">取消</button>
+            </div>
+            <div class="ma-track"><div class="ma-fill" style="width:${pct}%"></div></div>
             <div class="ma-item-meta">
-              <span>${formatBytes(it.received_bytes)} / ${it.total_bytes ? formatBytes(it.total_bytes) : "--"} (${it.percent}%)</span>
+              <span>${formatBytes(it.received_bytes)} / ${it.total_bytes ? formatBytes(it.total_bytes) : "--"} (${pct}%)</span>
               <span>${formatSpeed(it.speed_bps)}</span>
             </div>
-          </div>`
-        )
+          </div>`;
+        })
         .join("");
     }
 
@@ -638,6 +673,51 @@
     $("ma-open-backfill-btn").addEventListener("click", () => {
       haptic("light");
       openSheet("ma-sheet-backfill");
+    });
+
+    $("ma-gc-btn").addEventListener("click", async () => {
+      const btn = $("ma-gc-btn");
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = "释放中...";
+      haptic("medium");
+      try {
+        const res = await api("/api/system/gc", { method: "POST" });
+        haptic("success");
+        if (res.before && res.after) {
+          toast(`内存已回收：RSS ${formatMb(res.before.rss_bytes)} → ${formatMb(res.after.rss_bytes)}`, "success");
+        } else {
+          toast("已执行内存缓存回收", "success");
+        }
+        await loadOverview();
+      } catch (err) {
+        haptic("error");
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+
+    $("ma-active-list").addEventListener("click", async (e) => {
+      const cancelBtn = e.target.closest(".ma-active-cancel");
+      if (!cancelBtn) return;
+      const taskId = cancelBtn.dataset.taskId;
+      if (!taskId) return;
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "取消中...";
+      haptic("medium");
+      try {
+        await api(`/api/downloads/active/${encodeURIComponent(taskId)}/cancel`, { method: "POST" });
+        haptic("success");
+        toast("已发送取消下载请求", "info");
+        await loadOverview();
+      } catch (err) {
+        haptic("error");
+        toast(err.message, "error");
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "取消";
+      }
     });
 
     $("ma-bf-stop-btn").addEventListener("click", async () => {

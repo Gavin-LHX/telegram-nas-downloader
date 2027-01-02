@@ -37,6 +37,23 @@ download:
   min_bytes: 0
   max_bytes: 0
 
+  # Download speed limit in MB/s (0 = unlimited). / 下载限速（MB/s，0 为不限速）
+  speed_limit_mbps: 0
+
+  # Minimum free disk space in GB before downloading (0 = disabled). / 磁盘最低保留空间（GB，0 为不限制）
+  min_free_gb: 0
+
+  # Case-insensitive substring filters matched against message caption and filename.
+  # 关键词过滤（不区分大小写，同时匹配消息说明和文件名）：
+  # Non-empty include_keywords downloads only matching videos. / 包含关键词（非空时仅下载命中的视频）
+  include_keywords: []
+  # Videos matching any exclude_keywords entry are skipped. / 排除关键词（命中任意项时跳过）
+  exclude_keywords: []
+
+  # Generate an Emby / Jellyfin / Kodi compatible .nfo metadata sidecar per video.
+  # 下载完成后自动生成 Emby / Jellyfin / Kodi 兼容的 .nfo 元数据文件。
+  generate_nfo: false
+
   # Available variables:
   # chat_id, chat_title, message_id, date, filename, ext
   layout: "{chat_title}/{date:%Y-%m}/{message_id}_{filename}"
@@ -83,3 +100,13 @@ bot:
   notify_on_failure: true
   notify_on_backfill: true
   allow_direct_downloads: true
+
+postprocess:
+  # Optional Emby / Jellyfin library refresh & Webhook notifications (LAN/local http:// endpoints).
+  # 可选：下载完成后的 Emby / Jellyfin 媒体库刷新与 Webhook 推送（支持本机/局域网 http:// 地址）。
+  # Example / 示例: "http://127.0.0.1:8096"
+  emby_url: ""
+  # Can also be set via EMBY_API_KEY env var or ${EMBY_API_KEY}. / 也可通过 EMBY_API_KEY 环境变量提供。
+  emby_api_key: ""
+  # Example / 示例: "http://127.0.0.1:9000/webhook"
+  webhook_url: ""

@@ -5,6 +5,7 @@ pub mod db;
 pub mod downloader;
 pub mod events;
 pub mod network;
+pub mod postprocess;
 pub mod service;
 pub mod session;
 pub mod web;

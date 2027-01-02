@@ -20,7 +20,10 @@ use telegram_nas_downloader::bot::{
 };
 use telegram_nas_downloader::config::{load_config, render_layout, validate_layout};
 use telegram_nas_downloader::db::StateStore;
-use telegram_nas_downloader::downloader::{is_file_reference_error, is_transient_download_error};
+use telegram_nas_downloader::downloader::{
+    check_min_free_space, is_file_reference_error, is_transient_download_error,
+    matches_keyword_filters,
+};
 use telegram_nas_downloader::events::{EventHub, LogRingBuffer};
 use telegram_nas_downloader::service::{DownloaderService, read_process_memory};
 use telegram_nas_downloader::web::build_router;
@@ -596,6 +599,32 @@ bot:
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // New v0.2.4 POST routes require authentication when password is set.
+    for uri in [
+        "/api/system/gc",
+        "/api/downloads/cleanup",
+        "/api/downloads/active/nope/cancel",
+        "/api/postprocess/test-emby",
+        "/api/postprocess/test-webhook",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 on {uri}"
+        );
+    }
 }
 
 #[test]
@@ -689,4 +718,424 @@ fn test_memory_hardening_log_truncation_auth_pruning_sqlite_shrink_and_proc_mem(
         assert!(mem.rss_bytes > 0);
         assert!(mem.hwm_bytes >= mem.rss_bytes);
     }
+}
+
+#[test]
+fn test_keyword_filters_and_min_free_space_guards() {
+    let empty: Vec<String> = Vec::new();
+    assert!(matches_keyword_filters("Hello world", "clip.mp4", &empty, &empty));
+
+    let inc = vec!["4K".to_string(), "纪录片".to_string()];
+    let exc = vec!["sample".to_string(), "预告".to_string()];
+
+    // Case-insensitive match in caption or filename
+    assert!(matches_keyword_filters("Ultra 4k HDR release", "video.mp4", &inc, &empty));
+    assert!(matches_keyword_filters("no keyword", "自然纪录片_EP01.mkv", &inc, &empty));
+    assert!(!matches_keyword_filters("1080p rip", "video.mp4", &inc, &empty));
+
+    // Exclude takes priority over include (case-insensitive)
+    assert!(!matches_keyword_filters("4K 预告片", "movie.mp4", &inc, &exc));
+    assert!(!matches_keyword_filters("4K remux", "SAMPLE_cut.mp4", &inc, &exc));
+    assert!(matches_keyword_filters("4K remux", "movie.mp4", &inc, &exc));
+
+    // Disk space guard: disabled (<= 0), tiny threshold passes, impossibly huge fails
+    let dir = TempDir::new().unwrap();
+    assert!(check_min_free_space(dir.path(), 0.0).is_ok());
+    assert!(check_min_free_space(dir.path(), -1.0).is_ok());
+    assert!(check_min_free_space(dir.path(), 0.000001).is_ok());
+    let err = check_min_free_space(dir.path(), 1_000_000_000.0)
+        .expect_err("impossibly large min_free_gb should fail");
+    assert!(!err.is_empty());
+}
+
+#[tokio::test]
+async fn test_config_v024_fields_round_trip_and_speed_limit_helper() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = write_demo_config(dir.path(), "");
+
+    let hub = Arc::new(EventHub::new(64));
+    let logs = Arc::new(LogRingBuffer::new(Arc::clone(&hub), 200));
+    let svc = DownloaderService::new(cfg_path, Some(false), hub, logs).unwrap();
+    let app = build_router(Arc::clone(&svc));
+
+    // PUT /api/config with new download + postprocess fields
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "download": {
+                            "speed_limit_mbps": 12.5,
+                            "min_free_gb": 10.0,
+                            "include_keywords": ["4K", "HDR", "  "],
+                            "exclude_keywords": "sample, 预告",
+                            "generate_nfo": true
+                        },
+                        "postprocess": {
+                            "emby_url": "http://127.0.0.1:8096",
+                            "emby_api_key": "emby-secret-token",
+                            "webhook_url": "http://127.0.0.1:9000/hook"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let put_json = read_json(resp).await;
+    assert_eq!(put_json["config"]["download"]["speed_limit_mbps"], 12.5);
+    assert_eq!(put_json["config"]["download"]["min_free_gb"], 10.0);
+    assert_eq!(
+        put_json["config"]["download"]["include_keywords"],
+        json!(["4K", "HDR"])
+    );
+    assert_eq!(
+        put_json["config"]["download"]["exclude_keywords"],
+        json!(["sample", "预告"])
+    );
+    assert_eq!(put_json["config"]["download"]["generate_nfo"], true);
+    assert_eq!(
+        put_json["config"]["postprocess"]["emby_url"],
+        "http://127.0.0.1:8096"
+    );
+    assert_eq!(put_json["config"]["postprocess"]["emby_api_key_set"], true);
+    assert_eq!(
+        put_json["config"]["postprocess"]["webhook_url"],
+        "http://127.0.0.1:9000/hook"
+    );
+
+    // GET /api/config round-trip matches persisted values
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/config")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let get_json = read_json(resp).await;
+    assert_eq!(get_json["download"]["speed_limit_mbps"], 12.5);
+    assert_eq!(get_json["download"]["min_free_gb"], 10.0);
+    assert_eq!(get_json["download"]["include_keywords"], json!(["4K", "HDR"]));
+    assert_eq!(
+        get_json["download"]["exclude_keywords"],
+        json!(["sample", "预告"])
+    );
+    assert_eq!(get_json["download"]["generate_nfo"], true);
+    assert_eq!(
+        get_json["postprocess"]["emby_url"],
+        "http://127.0.0.1:8096"
+    );
+    assert_eq!(get_json["postprocess"]["emby_api_key_set"], true);
+    assert_eq!(
+        get_json["postprocess"]["webhook_url"],
+        "http://127.0.0.1:9000/hook"
+    );
+
+    // Overview status exposes speed_limit_mbps, min_free_gb, disk_low_space
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/overview")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ov = read_json(resp).await;
+    assert_eq!(ov["status"]["speed_limit_mbps"], 12.5);
+    assert_eq!(ov["status"]["min_free_gb"], 10.0);
+    assert!(ov["status"]["disk_low_space"].is_boolean());
+
+    // Huge min_free_gb triggers disk_low_space = true
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "download": { "min_free_gb": 1_000_000_000.0 } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let low_json = read_json(resp).await;
+    assert_eq!(low_json["status"]["disk_low_space"], true);
+
+    // clear_emby_api_key clears persisted key (when not overridden by env)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "postprocess": { "clear_emby_api_key": true } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cleared = read_json(resp).await;
+    assert_eq!(cleared["config"]["postprocess"]["emby_api_key_set"], false);
+
+    // set_speed_limit helper (used by Bot /speed)
+    let spd_res = svc.set_speed_limit(4.5).await.unwrap();
+    assert_eq!(spd_res["ok"], true);
+    assert_eq!(spd_res["speed_limit_mbps"], 4.5);
+    assert_eq!(svc.config().download.speed_limit_mbps, 4.5);
+    assert!(svc.set_speed_limit(-1.0).await.is_err());
+}
+
+#[tokio::test]
+async fn test_system_gc_cleanup_and_cancel_endpoints() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = write_demo_config(dir.path(), "");
+
+    let hub = Arc::new(EventHub::new(64));
+    let logs = Arc::new(LogRingBuffer::new(Arc::clone(&hub), 200));
+    let svc = DownloaderService::new(cfg_path, Some(false), hub, logs).unwrap();
+    let app = build_router(Arc::clone(&svc));
+
+    // 1. POST /api/system/gc
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/system/gc")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let gc_json = read_json(resp).await;
+    assert_eq!(gc_json["ok"], true);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(gc_json["before"]["rss_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(gc_json["after"]["rss_bytes"].as_u64().unwrap_or(0) > 0);
+    }
+
+    // 2. Seed existing file + orphan DB record + leftover tmp file, then POST /api/downloads/cleanup
+    let existing_video = dir.path().join("downloads").join("keep.mp4");
+    fs::write(&existing_video, b"valid video bytes").unwrap();
+    let missing_video = dir.path().join("downloads").join("deleted_on_nas.mp4");
+    svc.store()
+        .mark_done(-1001, 1, Some("doc:1"), "Demo", &existing_video, 17);
+    svc.store()
+        .mark_done(-1001, 2, Some("doc:2"), "Demo", &missing_video, 999);
+
+    let tmp_dir = svc.config().download.tmp_dir;
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let leftover = tmp_dir.join("-1001_99_deadbeef.part");
+    let leftover_bytes = vec![0xABu8; 4096];
+    fs::write(&leftover, &leftover_bytes).unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/downloads/cleanup")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let clean_json = read_json(resp).await;
+    assert_eq!(clean_json["ok"], true);
+    assert_eq!(clean_json["removed_records"], 1);
+    assert_eq!(clean_json["removed_tmp_files"], 1);
+    assert_eq!(clean_json["freed_bytes"], 4096);
+    assert!(!leftover.exists());
+    assert!(svc.store().get_download_by_message(-1001, 1).is_some());
+    assert!(svc.store().get_download_by_message(-1001, 2).is_none());
+
+    // 3. POST /api/downloads/active/nonexistent/cancel returns 404
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/downloads/active/nonexistent/cancel")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let cancel_err = read_json(resp).await;
+    assert!(cancel_err["detail"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn test_postprocess_emby_and_webhook_endpoints_with_mock_servers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = write_demo_config(dir.path(), "");
+
+    let hub = Arc::new(EventHub::new(64));
+    let logs = Arc::new(LogRingBuffer::new(Arc::clone(&hub), 200));
+    let svc = DownloaderService::new(cfg_path, Some(false), hub, logs).unwrap();
+    let app = build_router(Arc::clone(&svc));
+
+    // Mock Emby server
+    let emby_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let emby_addr = emby_listener.local_addr().unwrap();
+    let (emby_tx, emby_rx) = oneshot::channel::<String>();
+    let emby_srv = tokio::spawn(async move {
+        let (mut sock, _) = emby_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let _ = emby_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+        sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    });
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/postprocess/test-emby")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "emby_url": format!("http://{emby_addr}"),
+                        "emby_api_key": "mock-emby-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let emby_json = read_json(resp).await;
+    assert_eq!(emby_json["ok"], true);
+    let emby_req = emby_rx.await.unwrap();
+    emby_srv.await.unwrap();
+    assert!(emby_req.starts_with("POST /Library/Refresh HTTP/1.1\r\n"));
+    assert!(emby_req.contains("X-Emby-Token: mock-emby-key\r\n"));
+
+    // Mock Webhook server (also verify fallback to saved config when body overrides are omitted)
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let (wh_tx, wh_rx) = oneshot::channel::<String>();
+    let wh_srv = tokio::spawn(async move {
+        let (mut sock, _) = wh_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                let cl: usize = hdrs
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + cl {
+                    break;
+                }
+            }
+        }
+        let _ = wh_tx.send(String::from_utf8_lossy(&buf).into_owned());
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+
+    // Save webhook URL in config first
+    let save_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "postprocess": {
+                            "webhook_url": format!("http://{wh_addr}/notify")
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+
+    // Call test-webhook with empty body to exercise saved config fallback
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/postprocess/test-webhook")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let wh_json = read_json(resp).await;
+    assert_eq!(wh_json["ok"], true);
+    let wh_req = wh_rx.await.unwrap();
+    wh_srv.await.unwrap();
+    assert!(wh_req.starts_with("POST /notify HTTP/1.1\r\n"));
+    assert!(wh_req.contains("Content-Type: application/json\r\n"));
+    let (_, body_str) = wh_req.split_once("\r\n\r\n").unwrap();
+    let parsed_body: Value = serde_json::from_str(body_str).unwrap();
+    assert_eq!(parsed_body["event"], "test");
+    assert_eq!(parsed_body["data"]["test"], true);
+
+    // Unconfigured Emby test returns 400
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/postprocess/test-emby")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

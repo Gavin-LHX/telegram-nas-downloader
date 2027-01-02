@@ -13,4 +13,4 @@ desktop_applaunchname=telegram_nas.main
 checkport=false
 ctl_stop=true
 disable_authorization_path=false
-changelog=v__VERSION__: 全面内存防 OOM 加固：有界轻量监听队列、256KB 零拷贝分块 + posix_fadvise 主动释放页缓存、HTTP 代理子任务回收、空闲自动断开非主 DC 连接与 SQLite 定期收缩。
+changelog=v__VERSION__: 新增下载限速、低磁盘空间保护、包含/排除关键词过滤、活跃任务单任务取消、Emby/Jellyfin .nfo 自动生成与媒体库刷新、Webhook 回调通知、WebUI/MiniApp 实时内存监控与一键内存回收/残留清理，以及 Bot /mem、/cleanup、/speed 命令。

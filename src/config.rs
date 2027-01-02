@@ -47,7 +47,7 @@ pub struct TelegramConfig {
     pub session: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DownloadConfig {
     pub destination: PathBuf,
     pub chats: Vec<ChatTarget>,
@@ -61,6 +61,11 @@ pub struct DownloadConfig {
     pub max_bytes: u64,
     pub layout: String,
     pub video_extensions: BTreeSet<String>,
+    pub speed_limit_mbps: f64,
+    pub min_free_gb: f64,
+    pub include_keywords: Vec<String>,
+    pub exclude_keywords: Vec<String>,
+    pub generate_nfo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +132,14 @@ impl BotConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PostprocessConfig {
+    pub emby_url: Option<String>,
+    pub emby_api_key: Option<String>,
+    pub webhook_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub telegram: TelegramConfig,
     pub download: DownloadConfig,
@@ -136,6 +148,7 @@ pub struct AppConfig {
     pub network: NetworkConfig,
     pub web: WebConfig,
     pub bot: BotConfig,
+    pub postprocess: PostprocessConfig,
 }
 
 impl AppConfig {
@@ -173,6 +186,10 @@ pub fn is_web_password_from_env() -> bool {
 
 pub fn is_bot_token_from_env() -> bool {
     env_optional("TELEGRAM_BOT_TOKEN").is_some()
+}
+
+pub fn is_emby_api_key_from_env() -> bool {
+    env_optional("EMBY_API_KEY").is_some()
 }
 
 pub fn env_optional(key: &str) -> Option<String> {
@@ -259,6 +276,11 @@ pub fn default_raw_config(config_path: &Path) -> YamlValue {
             "max_bytes": 0,
             "layout": "{chat_title}/{date:%Y-%m}/{message_id}_{filename}",
             "video_extensions": exts,
+            "speed_limit_mbps": 0.0,
+            "min_free_gb": 0.0,
+            "include_keywords": [],
+            "exclude_keywords": [],
+            "generate_nfo": false,
         },
         "state": {
             "db": db,
@@ -283,6 +305,11 @@ pub fn default_raw_config(config_path: &Path) -> YamlValue {
             "notify_on_failure": true,
             "notify_on_backfill": true,
             "allow_direct_downloads": true,
+        },
+        "postprocess": {
+            "emby_url": "",
+            "emby_api_key": "",
+            "webhook_url": "",
         }
     });
     serde_yaml_ng::to_value(json).unwrap()
@@ -362,6 +389,7 @@ pub fn load_config(path: &Path, allow_incomplete: bool) -> Result<AppConfig, Con
     let net_raw = section(&expanded, "network");
     let web_raw = section(&expanded, "web");
     let bot_raw = section(&expanded, "bot");
+    let post_raw = section(&expanded, "postprocess");
 
     let def_tg = section(&defaults, "telegram");
     let def_dl = section(&defaults, "download");
@@ -462,6 +490,19 @@ pub fn load_config(path: &Path, allow_incomplete: bool) -> Result<AppConfig, Con
         .or_else(|| yaml_non_empty_str(net_raw, "proxy"))
         .or_else(|| env_optional("TELEGRAM_PROXY_URL"));
 
+    let speed_limit_mbps = clamp_non_neg_f64(yaml_f64(dl_raw, "speed_limit_mbps", 0.0));
+    let min_free_gb = clamp_non_neg_f64(yaml_f64(dl_raw, "min_free_gb", 0.0));
+    let include_keywords = parse_keywords_yaml(dl_raw.and_then(|m| m.get("include_keywords")));
+    let exclude_keywords = parse_keywords_yaml(dl_raw.and_then(|m| m.get("exclude_keywords")));
+    let generate_nfo = yaml_bool(dl_raw, "generate_nfo", false);
+
+    let postprocess = PostprocessConfig {
+        emby_url: yaml_non_empty_str(post_raw, "emby_url"),
+        emby_api_key: env_optional("EMBY_API_KEY")
+            .or_else(|| yaml_non_empty_str(post_raw, "emby_api_key")),
+        webhook_url: yaml_non_empty_str(post_raw, "webhook_url"),
+    };
+
     Ok(AppConfig {
         telegram: TelegramConfig {
             api_id,
@@ -485,6 +526,11 @@ pub fn load_config(path: &Path, allow_incomplete: bool) -> Result<AppConfig, Con
             layout: yaml_non_empty_str(dl_raw, "layout")
                 .unwrap_or_else(|| "{chat_title}/{date:%Y-%m}/{message_id}_{filename}".into()),
             video_extensions,
+            speed_limit_mbps,
+            min_free_gb,
+            include_keywords,
+            exclude_keywords,
+            generate_nfo,
         },
         state: StateConfig {
             db: resolve_path_str(
@@ -522,6 +568,7 @@ pub fn load_config(path: &Path, allow_incomplete: bool) -> Result<AppConfig, Con
             notify_on_backfill: yaml_bool(bot_raw, "notify_on_backfill", true),
             allow_direct_downloads: yaml_bool(bot_raw, "allow_direct_downloads", true),
         },
+        postprocess,
     })
 }
 
@@ -739,6 +786,61 @@ fn yaml_u64(map: Option<&serde_yaml_ng::Mapping>, key: &str, default: u64) -> u6
         .unwrap_or(default)
 }
 
+fn yaml_f64(map: Option<&serde_yaml_ng::Mapping>, key: &str, default: f64) -> f64 {
+    map.and_then(|m| m.get(key))
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn clamp_non_neg_f64(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+pub fn parse_keywords_str(raw: &str) -> Vec<String> {
+    raw.replace('，', ",")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn parse_keywords_yaml(value: Option<&YamlValue>) -> Vec<String> {
+    let Some(val) = value else {
+        return Vec::new();
+    };
+    if let Some(s) = val.as_str() {
+        return parse_keywords_str(s);
+    }
+    let Some(seq) = val.as_sequence() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in seq {
+        match item {
+            YamlValue::String(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+            YamlValue::Number(n) => {
+                out.push(n.to_string());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn parse_chats_yaml(value: Option<&YamlValue>) -> Result<Vec<ChatTarget>, ConfigError> {
     let Some(seq) = value.and_then(|v| v.as_sequence()) else {
         return Ok(Vec::new());
@@ -861,5 +963,93 @@ fn expand_env_yaml(value: YamlValue, allow_missing: bool) -> Result<YamlValue, C
             Ok(YamlValue::String(replaced.into_owned()))
         }
         other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_new_download_and_postprocess_defaults_and_parsing() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.yaml");
+        fs::write(
+            &cfg_path,
+            r#"
+download:
+  speed_limit_mbps: -3.5
+  min_free_gb: -10
+  include_keywords: " 4K, HDR , , 中文测试，"
+  exclude_keywords:
+    - "  sample "
+    - ""
+    - "preview"
+  generate_nfo: true
+postprocess:
+  emby_url: " http://127.0.0.1:8096 "
+  emby_api_key: "secret-key-123"
+  webhook_url: "http://127.0.0.1:9000/hook"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(&cfg_path, true).unwrap();
+        assert_eq!(cfg.download.speed_limit_mbps, 0.0);
+        assert_eq!(cfg.download.min_free_gb, 0.0);
+        assert_eq!(cfg.download.include_keywords, vec!["4K", "HDR", "中文测试"]);
+        assert_eq!(cfg.download.exclude_keywords, vec!["sample", "preview"]);
+        assert!(cfg.download.generate_nfo);
+        assert_eq!(
+            cfg.postprocess.emby_url.as_deref(),
+            Some("http://127.0.0.1:8096")
+        );
+        if !is_emby_api_key_from_env() {
+            assert_eq!(
+                cfg.postprocess.emby_api_key.as_deref(),
+                Some("secret-key-123")
+            );
+        }
+        assert_eq!(
+            cfg.postprocess.webhook_url.as_deref(),
+            Some("http://127.0.0.1:9000/hook")
+        );
+    }
+
+    #[test]
+    fn test_positive_limits_and_env_expansion() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.yaml");
+        unsafe {
+            env::set_var("TEST_CORE_ENGINE_EMBY_KEY", "from-placeholder-key");
+        }
+        fs::write(
+            &cfg_path,
+            r#"
+download:
+  speed_limit_mbps: 12.5
+  min_free_gb: 25
+postprocess:
+  emby_api_key: "${TEST_CORE_ENGINE_EMBY_KEY}"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(&cfg_path, true).unwrap();
+        assert_eq!(cfg.download.speed_limit_mbps, 12.5);
+        assert_eq!(cfg.download.min_free_gb, 25.0);
+        assert!(cfg.download.include_keywords.is_empty());
+        assert!(cfg.download.exclude_keywords.is_empty());
+        assert!(!cfg.download.generate_nfo);
+        if !is_emby_api_key_from_env() {
+            assert_eq!(
+                cfg.postprocess.emby_api_key.as_deref(),
+                Some("from-placeholder-key")
+            );
+        }
+        unsafe {
+            env::remove_var("TEST_CORE_ENGINE_EMBY_KEY");
+        }
     }
 }

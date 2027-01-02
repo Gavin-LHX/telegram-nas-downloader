@@ -61,12 +61,23 @@ pub fn build_router(service: Arc<DownloaderService>) -> Router {
         .route("/api/downloads/chats", get(list_download_chats))
         .route("/api/downloads/retry-failed", post(retry_all_failed))
         .route("/api/downloads/from-link", post(download_from_link))
+        .route("/api/downloads/cleanup", post(cleanup_downloads))
+        .route(
+            "/api/downloads/active/{task_id}/cancel",
+            post(cancel_active_download),
+        )
         .route("/api/downloads/{record_id}/retry", post(retry_download))
         .route("/api/downloads/{record_id}", delete(delete_download))
         .route("/api/downloads/{record_id}/file", get(serve_download_file))
         .route("/api/bot/reconnect", post(bot_reconnect))
         .route("/api/bot/test-notify", post(bot_test_notify))
-        // Config, proxy & xray
+        // System maintenance, postprocess, config, proxy & xray
+        .route("/api/system/gc", post(system_gc))
+        .route("/api/postprocess/test-emby", post(postprocess_test_emby))
+        .route(
+            "/api/postprocess/test-webhook",
+            post(postprocess_test_webhook),
+        )
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/network/test-proxy", post(network_test_proxy))
         .route("/api/xray/status", get(xray_status))
@@ -676,6 +687,84 @@ async fn bot_test_notify(
     require_auth(&svc, &headers, q.auth_token.as_deref())?;
     let res = svc
         .send_test_bot_notification()
+        .await
+        .map_err(map_service_err)?;
+    Ok(Json(res).into_response())
+}
+
+// ------------------------------------------------------------------
+// System Maintenance & Postprocess
+// ------------------------------------------------------------------
+
+async fn system_gc(
+    State(svc): State<Arc<DownloaderService>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+) -> ApiResult {
+    require_auth(&svc, &headers, q.auth_token.as_deref())?;
+    Ok(Json(svc.trigger_memory_gc().await).into_response())
+}
+
+async fn cancel_active_download(
+    State(svc): State<Arc<DownloaderService>>,
+    headers: HeaderMap,
+    AxumPath(task_id): AxumPath<String>,
+    Query(q): Query<AuthQuery>,
+) -> ApiResult {
+    require_auth(&svc, &headers, q.auth_token.as_deref())?;
+    let res = svc
+        .cancel_active_download(&task_id)
+        .map_err(map_service_err)?;
+    Ok(Json(res).into_response())
+}
+
+async fn cleanup_downloads(
+    State(svc): State<Arc<DownloaderService>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+) -> ApiResult {
+    require_auth(&svc, &headers, q.auth_token.as_deref())?;
+    Ok(Json(svc.cleanup_orphans_and_tmp().await).into_response())
+}
+
+async fn postprocess_test_emby(
+    State(svc): State<Arc<DownloaderService>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    payload: Option<Json<Value>>,
+) -> ApiResult {
+    require_auth(&svc, &headers, q.auth_token.as_deref())?;
+    let body = payload.map(|Json(v)| v);
+    let emby_url = body
+        .as_ref()
+        .and_then(|v| v.get("emby_url"))
+        .and_then(|v| v.as_str());
+    let api_key = body.as_ref().and_then(|v| {
+        v.get("emby_api_key")
+            .or_else(|| v.get("api_key"))
+            .and_then(|x| x.as_str())
+    });
+    let res = svc
+        .test_emby_refresh(emby_url, api_key)
+        .await
+        .map_err(map_service_err)?;
+    Ok(Json(res).into_response())
+}
+
+async fn postprocess_test_webhook(
+    State(svc): State<Arc<DownloaderService>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    payload: Option<Json<Value>>,
+) -> ApiResult {
+    require_auth(&svc, &headers, q.auth_token.as_deref())?;
+    let body = payload.map(|Json(v)| v);
+    let webhook_url = body
+        .as_ref()
+        .and_then(|v| v.get("webhook_url"))
+        .and_then(|v| v.as_str());
+    let res = svc
+        .test_webhook(webhook_url)
         .await
         .map_err(map_service_err)?;
     Ok(Json(res).into_response())

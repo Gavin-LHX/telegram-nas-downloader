@@ -73,7 +73,7 @@
           </div>
           <div class="brand-text">
             <strong>TG NAS</strong>
-            <span id="app-version" class="version-pill">v0.1.0</span>
+            <span id="app-version" class="version-pill">v0.2.4</span>
           </div>
         </div>
         <button id="sidebar-close-btn" class="icon-btn mobile-only" aria-label="关闭导航">
@@ -236,10 +236,13 @@
               </div>
             </div>
 
-            <div class="kpi-card">
+            <div class="kpi-card" id="kpi-disk-card">
               <div class="kpi-top">
-                <span class="kpi-label">NAS 存储剩余</span>
-                <span class="kpi-icon amber">
+                <div class="kpi-label-row">
+                  <span class="kpi-label">NAS 存储剩余</span>
+                  <span id="kpi-disk-low-badge" class="badge danger hidden">空间不足</span>
+                </div>
+                <span class="kpi-icon amber" id="kpi-disk-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
                 </span>
               </div>
@@ -248,6 +251,58 @@
                 <div class="progress-track sm"><div class="progress-fill" id="kpi-disk-bar" style="width:0%"></div></div>
                 <span class="kpi-meta tabular" id="kpi-disk-detail">-</span>
               </div>
+            </div>
+          </div>
+
+          <!-- Memory & Maintenance + Quick Link Download -->
+          <div class="dash-utility-grid">
+            <div class="card mem-card">
+              <div class="card-header">
+                <div class="card-title-row wrap">
+                  <h3>内存与系统维护</h3>
+                  <span id="mem-status-badge" class="badge muted tabular">RSS -</span>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="dash-gc-btn" class="btn btn-secondary btn-sm">释放内存</button>
+                  <button type="button" id="dash-cleanup-btn" class="btn btn-ghost btn-sm">清理残留</button>
+                </div>
+              </div>
+              <div class="mem-metrics-grid tabular">
+                <div class="mem-metric">
+                  <span>常驻 RSS</span>
+                  <strong id="mem-rss">-</strong>
+                </div>
+                <div class="mem-metric">
+                  <span>私有堆 Anon</span>
+                  <strong id="mem-anon">-</strong>
+                </div>
+                <div class="mem-metric">
+                  <span>峰值 HWM</span>
+                  <strong id="mem-hwm">-</strong>
+                </div>
+              </div>
+              <p id="mem-hint" class="muted sm mem-hint">低内存 NAS 模式 · 可手动回收缓存或清理缺失记录与残留临时文件</p>
+            </div>
+
+            <div class="card quick-link-card">
+              <div class="card-header">
+                <div class="card-title-row wrap">
+                  <h3>快速链接直下</h3>
+                  <span class="badge info">支持多条链接</span>
+                </div>
+                <span class="muted sm">公开 / 私有 t.me 消息链接</span>
+              </div>
+              <form id="dash-link-form" class="dash-link-form">
+                <textarea
+                  id="dash-link-input"
+                  rows="2"
+                  placeholder="粘贴一条或多条 Telegram 消息链接（每行一条或空格分隔），如 https://t.me/channel/12345 或 https://t.me/c/123456/78"
+                ></textarea>
+                <div class="dash-link-footer">
+                  <span class="muted sm">走 MTProto 直接归档到 NAS，突破 20MB 限制</span>
+                  <button type="submit" id="dash-link-submit" class="btn btn-primary btn-sm">立即下载</button>
+                </div>
+              </form>
             </div>
           </div>
 
@@ -267,9 +322,11 @@
           <!-- Active Downloads -->
           <div class="card">
             <div class="card-header">
-              <div class="card-title-row">
+              <div class="card-title-row wrap">
                 <h3>实时下载队列</h3>
                 <span id="active-count-badge" class="badge muted">0 个任务</span>
+                <span id="active-speed-badge" class="badge info tabular hidden">总速度 0 B/s</span>
+                <span id="active-limit-badge" class="badge warning tabular hidden">限速 0 MB/s</span>
               </div>
               <div class="card-actions">
                 <button id="dash-reload-listener-btn" class="btn btn-ghost btn-sm">重载监听</button>
@@ -656,6 +713,14 @@
                   <span>最大文件限制 (MB，0 为不限)</span>
                   <input id="cfg-max-mb" type="number" min="0" step="0.1" />
                 </label>
+                <label class="field">
+                  <span>下载限速 (MB/s，0 为不限速)</span>
+                  <input id="cfg-speed-limit" type="number" min="0" step="0.5" placeholder="0" />
+                </label>
+                <label class="field">
+                  <span>磁盘最低保留空间 (GB，0 为不限制)</span>
+                  <input id="cfg-min-free-gb" type="number" min="0" step="1" placeholder="0" />
+                </label>
 
                 <div class="field span-2">
                   <span>目录与文件名模板 (layout)</span>
@@ -675,6 +740,15 @@
                 <label class="field span-2">
                   <span>视频扩展名白名单（逗号分隔）</span>
                   <input id="cfg-extensions" type="text" placeholder=".mp4, .mkv, .mov, .webm" />
+                </label>
+
+                <label class="field">
+                  <span>包含关键词（逗号分隔，留空不限）</span>
+                  <input id="cfg-include-keywords" type="text" placeholder="例如 4K, HDR, 纪录片" />
+                </label>
+                <label class="field">
+                  <span>排除关键词（逗号分隔，命中则跳过）</span>
+                  <input id="cfg-exclude-keywords" type="text" placeholder="例如 广告, 试看, sample" />
                 </label>
 
                 <div class="toggle-grid span-2">
@@ -698,6 +772,13 @@
                       <span class="muted sm">目标路径已存在时强制覆盖</span>
                     </div>
                     <input type="checkbox" id="cfg-overwrite" class="switch" />
+                  </label>
+                  <label class="toggle-row">
+                    <div>
+                      <strong>自动生成 Emby / Jellyfin .nfo 元数据文件</strong>
+                      <span class="muted sm">视频归档完成后在同目录写入兼容 Emby / Jellyfin / Kodi 的 .nfo 侧车文件</span>
+                    </div>
+                    <input type="checkbox" id="cfg-generate-nfo" class="switch" />
                   </label>
                 </div>
               </div>
@@ -855,6 +936,43 @@
                     <input type="checkbox" id="cfg-bot-notify-bf" class="switch" />
                   </label>
                 </div>
+              </div>
+            </div>
+
+            <!-- Emby / Jellyfin & Webhook Postprocess -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3>Emby / Jellyfin &amp; Webhook 联动</h3>
+                  <p class="muted sm">下载完成后自动触发媒体库扫描刷新，或向局域网 HTTP Webhook 推送 JSON 回调。</p>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="cfg-test-emby-btn" class="btn btn-secondary btn-sm">测试 Emby 刷新</button>
+                  <button type="button" id="cfg-test-webhook-btn" class="btn btn-secondary btn-sm">测试 Webhook</button>
+                  <button type="button" id="cfg-pp-save-btn" class="btn btn-primary btn-sm">保存联动配置</button>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>Emby / Jellyfin 服务地址 (emby_url)</span>
+                  <input id="cfg-emby-url" type="text" placeholder="http://127.0.0.1:8096" />
+                </label>
+                <div class="field">
+                  <label class="field-label-inner" for="cfg-emby-api-key">
+                    <span>Emby / Jellyfin API Key <small id="cfg-emby-key-status" class="muted"></small></span>
+                  </label>
+                  <input id="cfg-emby-api-key" type="password" placeholder="留空则保持当前密钥不变" autocomplete="off" />
+                  <label id="cfg-emby-clear-key-wrap" class="check-inline hidden">
+                    <input type="checkbox" id="cfg-emby-clear-key" />
+                    <span>清除密钥</span>
+                  </label>
+                </div>
+                <label class="field span-2">
+                  <span>Webhook 回调地址 (webhook_url)</span>
+                  <input id="cfg-webhook-url" type="text" placeholder="http://127.0.0.1:9000/webhook" />
+                  <small class="hint">归档完成后发送 POST JSON（包含事件类型、时间戳与文件详情）。</small>
+                </label>
+                <div id="postprocess-test-result" class="inline-alert hidden span-2"></div>
               </div>
             </div>
 
